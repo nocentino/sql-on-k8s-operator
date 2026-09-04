@@ -85,6 +85,23 @@ func FailoverSQL(agName string) string {
 		sanitizeIdentifier(agName))
 }
 
+// RequiredSyncSecondariesSQL returns the current REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
+// value for the AG (run on any replica; the setting is AG-wide).
+func RequiredSyncSecondariesSQL(agName string) string {
+	return fmt.Sprintf(
+		"SET NOCOUNT ON; SELECT required_synchronized_secondaries_to_commit FROM sys.availability_groups WHERE name = '%s';",
+		escapeSQLString(agName))
+}
+
+// SetRequiredSyncSecondariesSQL returns T-SQL to set REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
+// (run on the primary). The session context authorizes the operator as the external
+// cluster manager, matching how the Pacemaker resource agent issues this command.
+func SetRequiredSyncSecondariesSQL(agName string, n int32) string {
+	return fmt.Sprintf(
+		"EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';\nALTER AVAILABILITY GROUP %s SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = %d);",
+		sanitizeIdentifier(agName), n)
+}
+
 // RemoveReplicaSQL returns T-SQL to remove a replica from the AG (run on the primary).
 func RemoveReplicaSQL(agName, replicaName string) string {
 	return fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE REPLICA ON N'%s';",

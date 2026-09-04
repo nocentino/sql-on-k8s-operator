@@ -276,6 +276,30 @@ spec:
                 maxItems: 9
                 minItems: 1
                 type: array
+              requiredSynchronizedSecondariesToCommit:
+                description: |-
+                  RequiredSynchronizedSecondariesToCommit sets the AG's
+                  REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT option, the mechanism Pacemaker
+                  uses on Linux to guarantee a zero-data-loss failover target always exists.
+
+                  When set to N, the primary will not acknowledge a commit until N synchronous
+                  secondaries have hardened the log. This guarantees that when the primary
+                  fails, at least N secondaries are SYNCHRONIZED and ALTER AG FAILOVER will
+                  succeed instead of being rejected with error 41142.
+
+                  Trade-off: if fewer than N synchronous secondaries are available (e.g. they
+                  are down or still seeding), the primary blocks writes until they recover.
+                  For a 2-replica AG this means the surviving primary is read-only while its
+                  partner is offline. With 3 synchronous replicas, N=1 is the recommended
+                  setting. Must be <= (number of SynchronousCommit replicas - 1).
+
+                  Unset (default) leaves SQL Server's default of 0: writes never block, but
+                  an unplanned failover can be blocked by 41142 if no secondary was fully
+                  synchronized at the moment the primary failed. The operator enforces the
+                  configured value on every reconcile once the AG is initialized.
+                format: int32
+                minimum: 0
+                type: integer
               resources:
                 description: Resources defines CPU and memory requests/limits for
                   each replica.
@@ -456,6 +480,15 @@ spec:
             description: SQLServerAvailabilityGroupStatus defines the observed state
               of the AG.
             properties:
+              bootstrapAttempts:
+                description: |-
+                  BootstrapAttempts counts how many times the operator has dropped and
+                  retried the AG bootstrap because secondaries failed to converge. After
+                  maxBootstrapAttempts the operator stops retrying and surfaces a
+                  BootstrapFailed condition so the loop cannot indefinitely drop and
+                  recreate the AG. Reset to 0 when bootstrap succeeds.
+                format: int32
+                type: integer
               conditions:
                 description: Conditions represent the current state of the AG.
                 items:
@@ -523,6 +556,17 @@ spec:
               phase:
                 description: Phase summarizes the overall lifecycle phase.
                 type: string
+              primaryDiagsFailures:
+                description: |-
+                  PrimaryDiagsFailures counts consecutive sp_server_diagnostics probes
+                  against the primary that failed (timeout, exec error). After
+                  maxPrimaryDiagsFailures consecutive failures the operator treats the
+                  primary as unhealthy even though the Kubernetes pod is still Ready --
+                  catching "frozen primary" gray failures (SIGSTOP, kernel hang, scheduler
+                  deadlock) where the TCP listener stays open but SQL Server cannot respond.
+                  Reset to 0 on a successful probe.
+                format: int32
+                type: integer
               primaryNotReadySince:
                 description: |-
                   PrimaryNotReadySince records when the current primary pod first became NotReady.
@@ -565,6 +609,13 @@ spec:
                   - name
                   type: object
                 type: array
+              requiredSynchronizedSecondariesToCommit:
+                description: |-
+                  RequiredSynchronizedSecondariesToCommit is the value of
+                  REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT last observed on the primary.
+                  Populated only when spec.requiredSynchronizedSecondariesToCommit is set.
+                format: int32
+                type: integer
             type: object
         required:
         - spec
@@ -1204,11 +1255,8 @@ rules:
   - secrets
   verbs:
   - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - apps
@@ -1487,6 +1535,23 @@ spec:
     app.kubernetes.io/name: sql-on-k8s-operator
     control-plane: controller-manager
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: sql-on-k8s-operator
+  name: sql-on-k8s-operator-webhook-service
+  namespace: sql-on-k8s-operator-system
+spec:
+  ports:
+  - port: 443
+    protocol: TCP
+    targetPort: 9443
+  selector:
+    app.kubernetes.io/name: sql-on-k8s-operator
+    control-plane: controller-manager
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -1515,13 +1580,11 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
+        - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         command:
         - /manager
         image: nocentino/sql-on-k8s-operator:latest
-        imagePullPolicy: Always
-        env:
-        - name: ENABLE_WEBHOOKS
-          value: "false"
+        imagePullPolicy: IfNotPresent
         livenessProbe:
           httpGet:
             path: /healthz
@@ -1529,7 +1592,10 @@ spec:
           initialDelaySeconds: 15
           periodSeconds: 20
         name: manager
-        ports: []
+        ports:
+        - containerPort: 9443
+          name: webhook-server
+          protocol: TCP
         readinessProbe:
           httpGet:
             path: /readyz
@@ -1549,11 +1615,112 @@ spec:
             drop:
             - ALL
           readOnlyRootFilesystem: true
-        volumeMounts: []
+          runAsNonRoot: true
+          runAsUser: 65532
+        volumeMounts:
+        - mountPath: /tmp/k8s-webhook-server/serving-certs
+          name: webhook-certs
+          readOnly: true
       securityContext:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: sql-on-k8s-operator-controller-manager
       terminationGracePeriodSeconds: 10
-      volumes: []
+      volumes:
+      - name: webhook-certs
+        secret:
+          secretName: webhook-server-cert
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: sql-on-k8s-operator
+  name: sql-on-k8s-operator-metrics-certs
+  namespace: sql-on-k8s-operator-system
+spec:
+  dnsNames:
+  - SERVICE_NAME.SERVICE_NAMESPACE.svc
+  - SERVICE_NAME.SERVICE_NAMESPACE.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: sql-on-k8s-operator-selfsigned-issuer
+  secretName: metrics-server-cert
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: sql-on-k8s-operator
+  name: sql-on-k8s-operator-serving-cert
+  namespace: sql-on-k8s-operator-system
+spec:
+  dnsNames:
+  - sql-on-k8s-operator-webhook-service.sql-on-k8s-operator-system.svc
+  - sql-on-k8s-operator-webhook-service.sql-on-k8s-operator-system.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: sql-on-k8s-operator-selfsigned-issuer
+  secretName: webhook-server-cert
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: sql-on-k8s-operator
+  name: sql-on-k8s-operator-selfsigned-issuer
+  namespace: sql-on-k8s-operator-system
+spec:
+  selfSigned: {}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  annotations:
+    cert-manager.io/inject-ca-from: sql-on-k8s-operator-system/sql-on-k8s-operator-serving-cert
+  name: sql-on-k8s-operator-validating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: sql-on-k8s-operator-webhook-service
+      namespace: sql-on-k8s-operator-system
+      path: /validate-sql-mssql-microsoft-com-v1alpha1-sqlserveravailabilitygroup
+  failurePolicy: Fail
+  name: vsqlserveravailabilitygroup-v1alpha1.kb.io
+  rules:
+  - apiGroups:
+    - sql.mssql.microsoft.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - sqlserveravailabilitygroups
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: sql-on-k8s-operator-webhook-service
+      namespace: sql-on-k8s-operator-system
+      path: /validate-sql-mssql-microsoft-com-v1alpha1-sqlserverinstance
+  failurePolicy: Fail
+  name: vsqlserverinstance-v1alpha1.kb.io
+  rules:
+  - apiGroups:
+    - sql.mssql.microsoft.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - sqlserverinstances
+  sideEffects: None

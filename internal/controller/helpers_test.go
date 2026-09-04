@@ -12,11 +12,34 @@ package controller
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// TestReadinessProbeScript guards the storage-failure detection contract: the
+// readiness probe must gate on the local PRIMARY role, must look for the
+// database states that storage loss produces, and must keep the same
+// pipefail/sentinel hardening as the liveness probe.
+func TestReadinessProbeScript(t *testing.T) {
+	for _, want := range []string{
+		"set -o pipefail",
+		"-b -l 5 -t 5",
+		"rs.is_local = 1",
+		"rs.role_desc = 'PRIMARY'",
+		"'SUSPECT'", "'RECOVERY_PENDING'", "'OFFLINE'", "'EMERGENCY'",
+		"grep -q '^PROBEOK$'",
+	} {
+		if !strings.Contains(readinessProbeScript, want) {
+			t.Errorf("readinessProbeScript missing %q", want)
+		}
+	}
+	if strings.Contains(probeScript, "sys.databases") {
+		t.Error("liveness probeScript must not check database state (restart would not fix storage)")
+	}
+}
 
 func TestPodNameForReplica(t *testing.T) {
 	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{

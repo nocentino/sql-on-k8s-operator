@@ -18,6 +18,9 @@ spec:
     enabled: true
     failoverThresholdSeconds: 30
     healthThreshold: system
+  # Guarantees a SYNCHRONIZED failover target always exists (Pacemaker-equivalent).
+  # With 3 sync replicas, the primary waits for 1 secondary ack before committing.
+  requiredSynchronizedSecondariesToCommit: 1
   replicas:
     - name: primary
       availabilityMode: SynchronousCommit
@@ -32,7 +35,7 @@ spec:
       readableSecondary: true
   storage:
     dataVolumeSize: "20Gi"
-    storageClassName: managed-csi-premium
+    storageClassName: px-csi-mssql
     reclaimPolicy: Delete
   mssqlConf:
     "sqlagent.enabled": "true"

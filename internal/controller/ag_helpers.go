@@ -120,3 +120,16 @@ exit 0
 //   - `2>/dev/null` drops sqlcmd stderr entirely (kubelet captures it from the
 //     container exec anyway) so it can never pollute grep's input.
 const probeScript = `set -o pipefail; SQLCMDPASSWORD="${MSSQL_SA_PASSWORD}" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -l 5 -t 5 -Q "SET NOCOUNT ON; SELECT 'PROBEOK'" 2>/dev/null | grep -q '^PROBEOK$'`
+
+// readinessProbeScript extends probeScript with a storage-failure check that only
+// applies when the local replica is PRIMARY. When the primary loses its volume,
+// SQL Server keeps answering on the network but takes the affected databases to
+// SUSPECT / RECOVERY_PENDING / OFFLINE (errors 823/824/9001). sp_server_diagnostics
+// does NOT surface this (its io_subsystem component can only report clean|warning),
+// so the readiness probe is the signal that flips the pod NotReady and starts the
+// automatic failover timer. It also pulls the broken primary out of the listener
+// Service. Secondaries are exempt because RESTORING/RECOVERING are normal there.
+//
+// Liveness intentionally keeps the plain probeScript: restarting the container
+// would not fix storage and would destroy the errorlog needed for diagnosis.
+const readinessProbeScript = `set -o pipefail; SQLCMDPASSWORD="${MSSQL_SA_PASSWORD}" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -l 5 -t 5 -Q "SET NOCOUNT ON; IF EXISTS (SELECT 1 FROM sys.databases d JOIN sys.dm_hadr_database_replica_states drs ON drs.database_id = d.database_id AND drs.is_local = 1 JOIN sys.dm_hadr_availability_replica_states rs ON rs.replica_id = drs.replica_id AND rs.is_local = 1 WHERE rs.role_desc = 'PRIMARY' AND d.state_desc IN ('SUSPECT','RECOVERY_PENDING','OFFLINE','EMERGENCY')) SELECT 'DBFAIL' ELSE SELECT 'PROBEOK'" 2>/dev/null | grep -q '^PROBEOK$'`

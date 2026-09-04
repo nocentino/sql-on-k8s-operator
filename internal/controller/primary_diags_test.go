@@ -133,6 +133,16 @@ func TestEvaluatePrimaryDiagsResult(t *testing.T) {
 			wantNewCount:  0,
 			wantUnhealthy: true,
 		},
+		{
+			// io_subsystem can only ever be clean|warning per SQL Server docs; it must
+			// never drive a failover decision at any threshold.
+			name:          "io_subsystem warning alone is healthy at threshold=query_processing",
+			currentCount:  0,
+			diag:          sqlutil.ServerDiagnostics{System: true, Resource: true, QueryProcessing: true, IOSubsystem: false},
+			threshold:     "query_processing",
+			wantNewCount:  0,
+			wantUnhealthy: false,
+		},
 
 		// --- Recovery pattern: fault then recovery must clear the counter ---
 		{

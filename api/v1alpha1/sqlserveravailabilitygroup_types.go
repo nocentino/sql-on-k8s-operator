@@ -191,6 +191,29 @@ type SQLServerAvailabilityGroupSpec struct {
 	// +optional
 	AutomaticFailover *AutomaticFailoverSpec `json:"automaticFailover,omitempty"`
 
+	// RequiredSynchronizedSecondariesToCommit sets the AG's
+	// REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT option, the mechanism Pacemaker
+	// uses on Linux to guarantee a zero-data-loss failover target always exists.
+	//
+	// When set to N, the primary will not acknowledge a commit until N synchronous
+	// secondaries have hardened the log. This guarantees that when the primary
+	// fails, at least N secondaries are SYNCHRONIZED and ALTER AG FAILOVER will
+	// succeed instead of being rejected with error 41142.
+	//
+	// Trade-off: if fewer than N synchronous secondaries are available (e.g. they
+	// are down or still seeding), the primary blocks writes until they recover.
+	// For a 2-replica AG this means the surviving primary is read-only while its
+	// partner is offline. With 3 synchronous replicas, N=1 is the recommended
+	// setting. Must be <= (number of SynchronousCommit replicas - 1).
+	//
+	// Unset (default) leaves SQL Server's default of 0: writes never block, but
+	// an unplanned failover can be blocked by 41142 if no secondary was fully
+	// synchronized at the moment the primary failed. The operator enforces the
+	// configured value on every reconcile once the AG is initialized.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RequiredSynchronizedSecondariesToCommit *int32 `json:"requiredSynchronizedSecondariesToCommit,omitempty"`
+
 	// Listener configures the read-write AG listener Service.
 	// The service selector is automatically updated to point only at the current primary replica.
 	// +optional
@@ -283,6 +306,12 @@ type SQLServerAvailabilityGroupStatus struct {
 	// Reset to 0 on a successful probe.
 	// +optional
 	PrimaryDiagsFailures int32 `json:"primaryDiagsFailures,omitempty"`
+
+	// RequiredSynchronizedSecondariesToCommit is the value of
+	// REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT last observed on the primary.
+	// Populated only when spec.requiredSynchronizedSecondariesToCommit is set.
+	// +optional
+	RequiredSynchronizedSecondariesToCommit *int32 `json:"requiredSynchronizedSecondariesToCommit,omitempty"`
 
 	// Conditions represent the current state of the AG.
 	// +listType=map

@@ -171,6 +171,11 @@ func (in *SQLServerAvailabilityGroupSpec) DeepCopyInto(out *SQLServerAvailabilit
 		*out = new(AutomaticFailoverSpec)
 		**out = **in
 	}
+	if in.RequiredSynchronizedSecondariesToCommit != nil {
+		in, out := &in.RequiredSynchronizedSecondariesToCommit, &out.RequiredSynchronizedSecondariesToCommit
+		*out = new(int32)
+		**out = **in
+	}
 	if in.Listener != nil {
 		in, out := &in.Listener, &out.Listener
 		*out = new(ListenerSpec)
@@ -221,6 +226,11 @@ func (in *SQLServerAvailabilityGroupStatus) DeepCopyInto(out *SQLServerAvailabil
 	if in.PrimaryNotReadySince != nil {
 		in, out := &in.PrimaryNotReadySince, &out.PrimaryNotReadySince
 		*out = (*in).DeepCopy()
+	}
+	if in.RequiredSynchronizedSecondariesToCommit != nil {
+		in, out := &in.RequiredSynchronizedSecondariesToCommit, &out.RequiredSynchronizedSecondariesToCommit
+		*out = new(int32)
+		**out = **in
 	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions

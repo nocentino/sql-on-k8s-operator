@@ -129,7 +129,10 @@ type ServerDiagnostics struct {
 	System          bool // OS schedulers, CPU, memory allocator
 	Resource        bool // Buffer pool, out-of-memory conditions
 	QueryProcessing bool // Deadlocked workers, long-running queries
-	IOSubsystem     bool // I/O latency, hung writes, storage failures
+	// IOSubsystem is diagnostic only: SQL Server reports it as clean|warning, never
+	// error, so it is deliberately excluded from IsHealthyAt. false means "warning"
+	// (long I/Os or latch timeouts observed) and is surfaced in logs.
+	IOSubsystem bool
 }
 
 // IsHealthyAt returns true when the diagnostics pass the given threshold, where threshold
@@ -140,16 +143,15 @@ type ServerDiagnostics struct {
 //   - "resource"         → system or resource errors cause unhealthy
 //   - "query_processing" → system, resource, or query-processing errors cause unhealthy
 //
-// IOSubsystem is always included at every threshold level: a storage failure is always
-// critical regardless of the configured health sensitivity.
+// Storage failures are not detectable here; see readinessProbeScript in the controller.
 func (d ServerDiagnostics) IsHealthyAt(threshold string) bool {
 	switch threshold {
 	case "query_processing":
-		return d.System && d.IOSubsystem && d.Resource && d.QueryProcessing
+		return d.System && d.Resource && d.QueryProcessing
 	case "resource":
-		return d.System && d.IOSubsystem && d.Resource
+		return d.System && d.Resource
 	default: // "system"
-		return d.System && d.IOSubsystem
+		return d.System
 	}
 }
 
@@ -246,6 +248,20 @@ WHERE ag.name = '%s' AND rs.is_local = 1;`, escapeSQLString(agName))
 		}
 	}
 	return "", nil
+}
+
+// GetRequiredSyncSecondaries returns the AG's REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT.
+func (e *Executor) GetRequiredSyncSecondaries(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (int32, error) {
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, RequiredSyncSecondariesSQL(agName))
+	if err != nil {
+		return 0, err
+	}
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		if n, perr := strconv.Atoi(strings.TrimSpace(line)); perr == nil {
+			return int32(n), nil
+		}
+	}
+	return 0, fmt.Errorf("no numeric value in output %q", res.Stdout)
 }
 
 // ReadFileFromPod reads a file from inside a pod and returns its raw bytes.

@@ -91,6 +91,19 @@ func TestFailoverSQLIsSafe(t *testing.T) {
 	}
 }
 
+func TestRequiredSyncSecondariesSQL(t *testing.T) {
+	get := RequiredSyncSecondariesSQL("My'AG")
+	if !strings.Contains(get, "name = 'My''AG'") {
+		t.Errorf("expected escaped AG name in query, got: %s", get)
+	}
+	set := SetRequiredSyncSecondariesSQL("MyAG", 1)
+	for _, want := range []string{"[MyAG]", "external_cluster", "REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1"} {
+		if !strings.Contains(set, want) {
+			t.Errorf("expected %q in output, got: %s", want, set)
+		}
+	}
+}
+
 func TestCreateEndpointSQLInterpolation(t *testing.T) {
 	got := CreateEndpointSQL("AGEP", "cert_mssql_ag_0", 5022)
 	if !strings.Contains(got, "[AGEP]") {

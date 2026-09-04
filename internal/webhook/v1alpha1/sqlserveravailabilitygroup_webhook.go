@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -148,6 +149,21 @@ func validateAGSpec(obj *sqlv1alpha1.SQLServerAvailabilityGroup) field.ErrorList
 			errs = append(errs, field.Required(
 				field.NewPath("spec", "replicas").Index(i).Child("name"),
 				"replica name is required"))
+		}
+	}
+	if n := obj.Spec.RequiredSynchronizedSecondariesToCommit; n != nil {
+		syncReplicas := 0
+		for _, r := range obj.Spec.Replicas {
+			if r.AvailabilityMode == "" || r.AvailabilityMode == sqlv1alpha1.SynchronousCommit {
+				syncReplicas++
+			}
+		}
+		// Any synchronous replica can be primary, so at most syncReplicas-1 can ack.
+		maxN := max(int32(syncReplicas-1), 0)
+		if *n < 0 || *n > maxN {
+			errs = append(errs, field.Invalid(
+				field.NewPath("spec", "requiredSynchronizedSecondariesToCommit"), *n,
+				fmt.Sprintf("must be between 0 and %d (number of SynchronousCommit replicas - 1)", maxN)))
 		}
 	}
 	if obj.Spec.Listener != nil && obj.Spec.Listener.Port != 0 &&

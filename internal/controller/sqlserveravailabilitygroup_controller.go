@@ -218,6 +218,11 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 		return ctrl.Result{}, fmt.Errorf("could not update AG status: %w", err)
 	}
 
+	// 6b. Enforce REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT when configured.
+	if err := r.reconcileRequiredSyncSecondaries(ctx, ag); err != nil {
+		log.Info("Could not reconcile requiredSynchronizedSecondariesToCommit; will retry next cycle", "err", err)
+	}
+
 	// 7. Automatic failover detection (CLUSTER_TYPE = EXTERNAL only).
 	// reconcileFailover checks whether the primary pod is NotReady and, if it has
 	// been NotReady for longer than the configured threshold, promotes the best
@@ -1447,7 +1452,7 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 							ReadinessProbe: &corev1.Probe{
 								ProbeHandler: corev1.ProbeHandler{
 									Exec: &corev1.ExecAction{
-										Command: []string{"/bin/bash", "-c", probeScript},
+										Command: []string{"/bin/bash", "-c", readinessProbeScript},
 									},
 								},
 								InitialDelaySeconds: 45,
@@ -2352,9 +2357,66 @@ func (r *SQLServerAvailabilityGroupReconciler) primaryDiagsUnhealthy(
 			"threshold", threshold,
 			"system", diag.System,
 			"resource", diag.Resource,
-			"queryProcessing", diag.QueryProcessing)
+			"queryProcessing", diag.QueryProcessing,
+			"ioSubsystemClean", diag.IOSubsystem)
+	case !diag.IOSubsystem:
+		log.Info("sp_server_diagnostics io_subsystem reports warning (long I/Os or latch timeouts); not a failover trigger",
+			"pod", podName)
 	}
 	return unhealthy
+}
+
+// reconcileRequiredSyncSecondaries makes the AG's REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
+// match spec.requiredSynchronizedSecondariesToCommit. This is the same knob the Pacemaker
+// resource agent manages on Linux: by refusing commits until N secondaries have hardened
+// the log, the primary guarantees that a SYNCHRONIZED failover target exists at the
+// moment it dies, so ALTER AG FAILOVER cannot be rejected with 41142.
+//
+// A nil spec value means "unmanaged" — the operator leaves whatever SQL Server has.
+// Runs only after bootstrap so seeding is never blocked, and only against a pod that
+// is actually PRIMARY (ALTER AG SET is a primary-only DDL).
+func (r *SQLServerAvailabilityGroupReconciler) reconcileRequiredSyncSecondaries(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
+	log := logf.FromContext(ctx)
+	want := ag.Spec.RequiredSynchronizedSecondariesToCommit
+	if want == nil || !ag.Status.InitializationComplete || ag.Status.PrimaryReplica == "" {
+		return nil
+	}
+	saPassword, err := r.getSAPassword(ctx, ag)
+	if err != nil {
+		return err
+	}
+	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
+	primary := ag.Status.PrimaryReplica
+
+	role, err := exec.GetAGRole(ctx, ag.Namespace, primary, containerName, saPassword, ag.Spec.AGName)
+	if err != nil {
+		return err
+	}
+	if role != agRolePrimary {
+		return nil // mid-failover; the next reconcile will see the real primary
+	}
+
+	current, err := exec.GetRequiredSyncSecondaries(ctx, ag.Namespace, primary, containerName, saPassword, ag.Spec.AGName)
+	if err != nil {
+		return err
+	}
+	if current != *want {
+		if _, err := exec.ExecSQL(ctx, ag.Namespace, primary, containerName, saPassword,
+			sqlutil.SetRequiredSyncSecondariesSQL(ag.Spec.AGName, *want)); err != nil {
+			return err
+		}
+		log.Info("Set REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT", "ag", ag.Spec.AGName, "from", current, "to", *want)
+		current = *want
+	}
+
+	if ag.Status.RequiredSynchronizedSecondariesToCommit == nil || *ag.Status.RequiredSynchronizedSecondariesToCommit != current {
+		patch := client.MergeFrom(ag.DeepCopy())
+		ag.Status.RequiredSynchronizedSecondariesToCommit = &current
+		if err := r.Status().Patch(ctx, ag, patch); err != nil {
+			return fmt.Errorf("could not record requiredSynchronizedSecondariesToCommit: %w", err)
+		}
+	}
+	return nil
 }
 
 // reconcileFailover detects primary pod failures and automatically promotes a synchronous
@@ -2644,11 +2706,17 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileCertificateExpiry(ctx co
 		if out == "" {
 			continue
 		}
-		// sqlcmd returns rows line-by-line; take the first non-empty line.
-		line := strings.TrimSpace(strings.SplitN(out, "\n", 2)[0])
-		expiry, parseErr := time.Parse("2006-01-02 15:04:05", line)
-		if parseErr != nil {
-			log.Info("Could not parse cert expiry date", "pod", podName, "raw", line, "err", parseErr)
+		// sqlcmd emits a header and a "----" separator before the value; take the
+		// first line that parses as a timestamp.
+		var expiry time.Time
+		for line := range strings.SplitSeq(out, "\n") {
+			if t, parseErr := time.Parse("2006-01-02 15:04:05", strings.TrimSpace(line)); parseErr == nil {
+				expiry = t
+				break
+			}
+		}
+		if expiry.IsZero() {
+			log.V(1).Info("Could not parse cert expiry date", "pod", podName, "raw", out)
 			continue
 		}
 		if earliest.IsZero() || expiry.Before(earliest) {

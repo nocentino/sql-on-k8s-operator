@@ -82,6 +82,28 @@ var _ = Describe("SQLServerAvailabilityGroup Webhook", func() {
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 		})
+		It("accepts requiredSynchronizedSecondariesToCommit up to sync replicas - 1", func() {
+			n := int32(2) // 3 sync replicas (default mode) -> max 2
+			obj.Spec.RequiredSynchronizedSecondariesToCommit = &n
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+		It("rejects requiredSynchronizedSecondariesToCommit exceeding sync replicas - 1", func() {
+			n := int32(3)
+			obj.Spec.RequiredSynchronizedSecondariesToCommit = &n
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+		})
+		It("does not count asynchronous replicas toward requiredSynchronizedSecondariesToCommit", func() {
+			obj.Spec.Replicas[2].AvailabilityMode = sqlv1alpha1.AsynchronousCommit
+			n := int32(2) // only 2 sync replicas -> max 1
+			obj.Spec.RequiredSynchronizedSecondariesToCommit = &n
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).To(HaveOccurred())
+			n = 1
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
 	})
 
 	Context("ValidateUpdate", func() {
