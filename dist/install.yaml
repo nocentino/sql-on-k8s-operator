@@ -1583,7 +1583,7 @@ spec:
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         command:
         - /manager
-        image: nocentino/sql-on-k8s-operator:latest
+        image: nocentino/sql-on-k8s-operator:v0.45
         imagePullPolicy: IfNotPresent
         livenessProbe:
           httpGet:
