@@ -2190,6 +2190,7 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 				"old", primaryPodName, "new", candidatePod)
 			ag.Status.PrimaryReplica = candidatePod
 			ag.Status.PrimaryNotReadySince = nil
+			clearFailoverBlockedCondition(ag, "PrimaryRecovered")
 			if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
 				return ctrl.Result{}, fmt.Errorf("could not update primary record: %w", sErr)
 			}
@@ -2212,6 +2213,18 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 	log.Info("AG is headless (no primary); triggering immediate failover",
 		"recordedPrimary", primaryPodName)
 
+	// PrimaryNotReadySince may still be nil here: this path can be reached without
+	// the pod ever having gone K8s-NotReady (it restarted fast and reconnected as
+	// SECONDARY/RESOLVING instead of PRIMARY). Stamp a start time so repeated 41142
+	// rejections can still be timed and reported via setFailoverBlockedIfStuck.
+	if ag.Status.PrimaryNotReadySince == nil {
+		now := metav1.Now()
+		ag.Status.PrimaryNotReadySince = &now
+		if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
+			log.Error(sErr, "Could not record headless AG start time")
+		}
+	}
+
 	targetPod, selErr := r.selectFailoverTarget(ctx, ag)
 	if selErr != nil || targetPod == "" {
 		log.Info("No eligible failover target for headless AG; will retry", "err", selErr)
@@ -2223,6 +2236,7 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 	if foErr != nil {
 		if isUnsynchronizedError(foRes, foErr) {
 			log.Info("Failover target not synchronized (error 41142); will retry", "target", targetPod)
+			r.setFailoverBlockedIfStuck(ctx, ag, patch, ag.Status.PrimaryNotReadySince.Time)
 		} else {
 			log.Error(foErr, "Failover command failed for headless AG; will retry", "target", targetPod)
 		}
@@ -2233,6 +2247,7 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 	ag.Status.PrimaryReplica = targetPod
 	ag.Status.PrimaryNotReadySince = nil
 	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
+	clearFailoverBlockedCondition(ag, "FailoverSucceeded")
 	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
 		Type:               "Failover",
 		Status:             metav1.ConditionTrue,
@@ -2257,6 +2272,66 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 // and returns OCF_ERR_GENERIC to Pacemaker, never falling back to FORCE_FAILOVER.
 func isUnsynchronizedError(res sqlutil.ExecResult, err error) bool {
 	return sqlutil.HasSQLError(res, err, sqlutil.ErrCodeNotSynchronized)
+}
+
+// failoverBlockedGracePeriod is added on top of the failover threshold before the
+// operator surfaces FailoverBlocked. A single 41142 rejection is routine (the
+// target may still be mid-transition); only a primary failure that has stayed
+// unresolved for several minutes indicates every candidate is genuinely
+// unsynchronized and needs an operator's attention.
+const failoverBlockedGracePeriod = 5 * time.Minute
+
+// shouldSetFailoverBlocked is the pure predicate behind setFailoverBlockedIfStuck,
+// extracted so the threshold math can be unit tested without a live client.
+func shouldSetFailoverBlocked(af *sqlv1alpha1.AutomaticFailoverSpec, since, now time.Time) bool {
+	threshold := 30 * time.Second
+	if af != nil && af.FailoverThresholdSeconds > 0 {
+		threshold = max(time.Duration(af.FailoverThresholdSeconds)*time.Second, 10*time.Second)
+	}
+	return now.Sub(since) > threshold+failoverBlockedGracePeriod
+}
+
+// setFailoverBlockedIfStuck sets FailoverBlocked=True once a primary failure has
+// gone unresolved for longer than the failover threshold plus
+// failoverBlockedGracePeriod. Both automatic-failover paths—the NotReady timer in
+// reconcileFailover and the headless-AG path in failoverHeadlessAG—can have every
+// candidate rejected with error 41142; sharing this helper ensures whichever path
+// is active still surfaces the stuck state instead of retrying silently forever.
+func (r *SQLServerAvailabilityGroupReconciler) setFailoverBlockedIfStuck(
+	ctx context.Context,
+	ag *sqlv1alpha1.SQLServerAvailabilityGroup,
+	patch client.Patch,
+	since time.Time,
+) {
+	log := logf.FromContext(ctx)
+	now := time.Now()
+	if !shouldSetFailoverBlocked(ag.Spec.AutomaticFailover, since, now) {
+		return
+	}
+	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+		Type:   "FailoverBlocked",
+		Status: metav1.ConditionTrue,
+		Reason: "AllCandidatesUnsynchronized",
+		Message: fmt.Sprintf("No primary for %s; all failover candidates returned error 41142 (not synchronized); manual intervention may be required",
+			now.Sub(since).Round(time.Second)),
+		ObservedGeneration: ag.Generation,
+		LastTransitionTime: metav1.Now(),
+	})
+	if pErr := r.Status().Patch(ctx, ag, patch); pErr != nil {
+		log.Error(pErr, "Could not set FailoverBlocked condition")
+	}
+}
+
+// clearFailoverBlockedCondition resets FailoverBlocked=False. Callers fold this into
+// the same status object as their other changes; it does not patch by itself.
+func clearFailoverBlockedCondition(ag *sqlv1alpha1.SQLServerAvailabilityGroup, reason string) {
+	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+		Type:               "FailoverBlocked",
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		ObservedGeneration: ag.Generation,
+		LastTransitionTime: metav1.Now(),
+	})
 }
 
 // evaluatePrimaryDiagsResult is the pure state-transition for primaryDiagsUnhealthy.
@@ -2482,6 +2557,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 			if ag.Status.PrimaryNotReadySince != nil {
 				log.Info("Primary pod recovered; clearing failover timer", "pod", primaryPodName)
 				ag.Status.PrimaryNotReadySince = nil
+				clearFailoverBlockedCondition(ag, "PrimaryRecovered")
 				if err := r.Status().Patch(ctx, ag, patch); err != nil {
 					return ctrl.Result{}, fmt.Errorf("could not clear PrimaryNotReadySince: %w", err)
 				}
@@ -2537,6 +2613,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 			ag.Status.PrimaryReplica = candidatePod
 			ag.Status.PrimaryNotReadySince = nil
 			ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
+			clearFailoverBlockedCondition(ag, "PreStopFailoverDetected")
 			if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
 				return ctrl.Result{}, fmt.Errorf("could not update status after detecting preStop failover: %w", sErr)
 			}
@@ -2559,19 +2636,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 	if foErr != nil {
 		if isUnsynchronizedError(foRes, foErr) {
 			log.Info("Failover target not synchronized (error 41142); will retry with another candidate next reconcile", "target", targetPod)
-			if elapsed > threshold+5*time.Minute {
-				apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
-					Type:               "FailoverBlocked",
-					Status:             metav1.ConditionTrue,
-					Reason:             "AllCandidatesUnsynchronized",
-					Message:            fmt.Sprintf("Primary has been NotReady for %s but all failover candidates returned error 41142 (not synchronized); manual intervention may be required", elapsed.Round(time.Second)),
-					ObservedGeneration: ag.Generation,
-					LastTransitionTime: now,
-				})
-				if pErr := r.Status().Patch(ctx, ag, patch); pErr != nil {
-					log.Error(pErr, "Could not set FailoverBlocked condition")
-				}
-			}
+			r.setFailoverBlockedIfStuck(ctx, ag, patch, ag.Status.PrimaryNotReadySince.Time)
 		} else {
 			log.Error(foErr, "Failover command failed; will retry", "target", targetPod)
 		}
@@ -2581,14 +2646,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 	ag.Status.PrimaryReplica = targetPod
 	ag.Status.PrimaryNotReadySince = nil
 	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
-	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
-		Type:               "FailoverBlocked",
-		Status:             metav1.ConditionFalse,
-		Reason:             "FailoverSucceeded",
-		Message:            "",
-		ObservedGeneration: ag.Generation,
-		LastTransitionTime: now,
-	})
+	clearFailoverBlockedCondition(ag, "FailoverSucceeded")
 	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
 		Type:               "Failover",
 		Status:             metav1.ConditionTrue,

@@ -14,8 +14,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -38,6 +40,83 @@ func TestReadinessProbeScript(t *testing.T) {
 	}
 	if strings.Contains(probeScript, "sys.databases") {
 		t.Error("liveness probeScript must not check database state (restart would not fix storage)")
+	}
+}
+
+// TestShouldSetFailoverBlocked guards the timing contract shared by both 41142
+// call sites (reconcileFailover's NotReady timer and failoverHeadlessAG): a
+// single rejection must not trip FailoverBlocked, but a primary failure stuck
+// well past threshold+grace must.
+func TestShouldSetFailoverBlocked(t *testing.T) {
+	since := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		af   *sqlv1alpha1.AutomaticFailoverSpec
+		now  time.Time
+		want bool
+	}{
+		{
+			name: "just past default threshold is not stuck",
+			af:   nil,
+			now:  since.Add(35 * time.Second),
+			want: false,
+		},
+		{
+			name: "default threshold + grace period exactly is not stuck",
+			af:   nil,
+			now:  since.Add(30*time.Second + failoverBlockedGracePeriod),
+			want: false,
+		},
+		{
+			name: "default threshold + grace period + 1s is stuck",
+			af:   nil,
+			now:  since.Add(30*time.Second + failoverBlockedGracePeriod + time.Second),
+			want: true,
+		},
+		{
+			name: "custom threshold is honored",
+			af:   &sqlv1alpha1.AutomaticFailoverSpec{FailoverThresholdSeconds: 120},
+			now:  since.Add(120*time.Second + failoverBlockedGracePeriod + time.Second),
+			want: true,
+		},
+		{
+			name: "custom threshold not yet exceeded",
+			af:   &sqlv1alpha1.AutomaticFailoverSpec{FailoverThresholdSeconds: 120},
+			now:  since.Add(60 * time.Second),
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldSetFailoverBlocked(tc.af, since, tc.now); got != tc.want {
+				t.Errorf("shouldSetFailoverBlocked() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClearFailoverBlockedCondition ensures clearing always produces status=False
+// regardless of prior condition state, and preserves the caller-supplied reason.
+func TestClearFailoverBlockedCondition(t *testing.T) {
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{
+		Status: sqlv1alpha1.SQLServerAvailabilityGroupStatus{
+			Conditions: []metav1.Condition{{
+				Type:   "FailoverBlocked",
+				Status: metav1.ConditionTrue,
+				Reason: "AllCandidatesUnsynchronized",
+			}},
+		},
+	}
+	clearFailoverBlockedCondition(ag, "FailoverSucceeded")
+	cond := apimeta.FindStatusCondition(ag.Status.Conditions, "FailoverBlocked")
+	if cond == nil {
+		t.Fatal("FailoverBlocked condition not found after clear")
+	}
+	if cond.Status != metav1.ConditionFalse {
+		t.Errorf("Status = %v, want False", cond.Status)
+	}
+	if cond.Reason != "FailoverSucceeded" {
+		t.Errorf("Reason = %q, want %q", cond.Reason, "FailoverSucceeded")
 	}
 }
 
