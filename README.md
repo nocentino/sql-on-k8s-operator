@@ -271,6 +271,16 @@ spec:
 
 **Known limitation:** `requiredSynchronizedSecondariesToCommit` measurably reduces but does not deterministically eliminate the 41142 dead-end under a *compound* failure — a second primary failure landing while the operator is still mid-recovery from a first one (e.g. during the bilateral HADR endpoint restart for a stuck NOT SYNCHRONIZING secondary) can still leave every candidate unsynchronized. When this happens the operator does not fall back to `FORCE_FAILOVER_ALLOW_DATA_LOSS` — it surfaces a `FailoverBlocked` status condition (see below) and waits for manual intervention, the same behavior Pacemaker's `ag-helper` uses.
 
+### Two-replica AG considerations
+
+Deploying with exactly one primary and one synchronous secondary is fully supported — bootstrap and automatic failover both work the same as with 3+ replicas. However, a 2-replica AG has no fallback secondary, which matters if the sole secondary goes down while the primary is serving writes.
+
+Even with `requiredSynchronizedSecondariesToCommit` left unset (default), a `SynchronousCommit` secondary that has not been definitively marked disconnected keeps the primary waiting on `HADR_SYNC_COMMIT` for its commit acknowledgment — this is SQL Server's own Always On behavior, not something the operator introduces. In testing on AKS, killing the sole secondary during active writes stalled a subsequent write on the primary for several minutes, bounded by how long the operator's [NOT SYNCHRONIZING recovery](#post-failover-not-synchronizing-recovery) ladder (re-seat → HADR endpoint restart → bilateral restart) took to reconnect it — reads were unaffected until the pending write's schema lock caused other sessions on the same database to stall too. With 3+ replicas this isn't visible because the primary always has another synchronized partner to fall back on.
+
+The operator intentionally does **not** auto-demote a stalled secondary to `ASYNCHRONOUS_COMMIT` to unblock the primary — trading durability for availability is an administrator decision, not one the operator should make silently.
+
+**Recommendation:** use 3+ replicas if write availability during a single secondary outage matters. If you do use a 2-replica AG, leave `requiredSynchronizedSecondariesToCommit` unset (setting it to 1 only makes the stall worse, since the primary would never proceed until the secondary reconnects) and expect a multi-minute write stall as a possible outcome of any secondary disruption.
+
 ### `FailoverBlocked` status condition
 
 If every failover candidate has rejected `ALTER AVAILABILITY GROUP FAILOVER` with error 41142 for longer than `failoverThresholdSeconds` + 5 minutes, the operator sets a `FailoverBlocked=True` condition on `status.conditions` with reason `AllCandidatesUnsynchronized`, so the stuck state is visible via `kubectl get sqlag` instead of only in operator logs. It is cleared (`False`, reason `FailoverSucceeded` or `PrimaryRecovered`) as soon as a failover succeeds or the recorded primary is confirmed healthy again. Manual recovery from a `FailoverBlocked=True` state — accepting data loss on whichever replica is most caught up — requires an out-of-band `ALTER AVAILABILITY GROUP [...] FORCE_FAILOVER_ALLOW_DATA_LOSS`; the operator will never issue this automatically.

@@ -1,0 +1,69 @@
+# SQLServerAvailabilityGroup sample — 2-replica AG (1 primary + 1 synchronous secondary).
+#
+# Answers GitHub issue #3: yes, 2 replicas is supported. Automatic failover works the
+# same way it does with 3+ replicas (the operator promotes the sole secondary once it's
+# SYNCHRONIZED). requiredSynchronizedSecondariesToCommit is left unset (default 0) here —
+# setting it to 1 would mean the primary blocks ALL writes whenever the secondary is
+# unreachable (no quorum to fall back to).
+#
+# Even with it unset, tested on AKS: killing the sole secondary during active writes can
+# still stall a write on the primary for several minutes (HADR_SYNC_COMMIT wait) until the
+# operator's recovery ladder reconnects it or the AG gives up on it. This is standard SQL
+# Server Always On behavior with only one synchronous secondary, not an operator bug. See
+# the README's "Two-replica AG considerations" section before choosing this over 3 replicas.
+#
+# NOT recommended for production: a 2-replica AG has no quorum. If the primary fails while
+# the secondary was behind (SYNCHRONIZING, not yet SYNCHRONIZED), automatic failover will
+# be rejected with error 41142 and the operator surfaces a FailoverBlocked condition rather
+# than risk data loss — there is no third replica to fall back to.
+#
+# Prerequisites:
+#   kubectl create secret generic mssql-ag-secret \
+#     --from-literal=SA_PASSWORD='YourStrong!Passw0rd'
+apiVersion: sql.mssql.microsoft.com/v1alpha1
+kind: SQLServerAvailabilityGroup
+metadata:
+  name: mssql-ag
+  namespace: default
+spec:
+  agName: "AG1"
+  image: mcr.microsoft.com/mssql/server:2025-latest
+  edition: Developer
+  acceptEula: "Y"
+  saPasswordSecretRef:
+    name: mssql-ag-secret
+    key: SA_PASSWORD
+  endpointPort: 5022
+  clusterType: EXTERNAL
+  automaticFailover:
+    enabled: true
+    failoverThresholdSeconds: 30
+    healthThreshold: system
+  replicas:
+    - name: primary
+      availabilityMode: SynchronousCommit
+      failoverMode: Automatic
+    - name: secondary-1
+      availabilityMode: SynchronousCommit
+      failoverMode: Automatic
+      readableSecondary: true
+  storage:
+    dataVolumeSize: "20Gi"
+    reclaimPolicy: Retain
+  mssqlConf:
+    "sqlagent.enabled": "true"
+  listener:
+    name: mssql-ag-listener
+    port: 1433
+    serviceType: LoadBalancer
+  readOnlyListener:
+    name: mssql-ag-listener-ro
+    port: 1433
+    serviceType: LoadBalancer
+  resources:
+    requests:
+      memory: "2Gi"
+      cpu: "500m"
+    limits:
+      memory: "4Gi"
+      cpu: "2"
