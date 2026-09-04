@@ -270,6 +270,11 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 		return ctrl.Result{}, fmt.Errorf("could not reconcile PV reclaim policy: %w", err)
 	}
 
+	// 9b. Reconcile PVC size for all replica PVCs (online volume expansion).
+	if err := r.reconcilePVCSize(ctx, ag); err != nil {
+		return ctrl.Result{}, fmt.Errorf("could not reconcile PVC size: %w", err)
+	}
+
 	// 10. Monitor endpoint certificate expiry. Does not rotate certs; surfaces a
 	// CertificateExpiring status condition when the earliest cert across reachable
 	// replicas has < 90 days remaining so operators can rotate manually.
@@ -2723,6 +2728,91 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcilePVCReclaimPolicy(ctx con
 		log.Info("Patched PV reclaimPolicy", "ag", ag.Name, "namespace", ag.Namespace, "pv", pv.Name, "policy", desired)
 	}
 	return nil
+}
+
+// reconcilePVCSize grows every replica's data PVC in place when spec.storage.dataVolumeSize
+// exceeds its current request. Only increases are ever applied — Kubernetes cannot shrink a
+// bound PVC, and the validating webhook already rejects a spec decrease; this reconciler-side
+// check is defense in depth since the webhook is not enabled by the bundled dist/install.yaml
+// (see README).
+//
+// The StatefulSet's volumeClaimTemplates entry is intentionally left untouched: that field is
+// immutable on a live StatefulSet. The CR spec is the source of truth for existing PVCs going
+// forward; a future *new* replica added by scaling up the AG would still use the template's
+// original size unless the StatefulSet is recreated (documented in the README as a known
+// limitation).
+func (r *SQLServerAvailabilityGroupReconciler) reconcilePVCSize(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
+	log := logf.FromContext(ctx)
+	desired := ag.Spec.Storage.DataVolumeSize
+	if desired.IsZero() {
+		return nil
+	}
+
+	pvcList := &corev1.PersistentVolumeClaimList{}
+	if err := r.List(ctx, pvcList, client.InNamespace(ag.Namespace)); err != nil {
+		return fmt.Errorf("could not list PVCs: %w", err)
+	}
+
+	namePrefix := "mssql-data-" + ag.Name + "-"
+	resizing := false
+	var blockedReason string
+	for i := range pvcList.Items {
+		pvc := &pvcList.Items[i]
+		if !strings.HasPrefix(pvc.Name, namePrefix) {
+			continue
+		}
+		current := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+		if current.Cmp(desired) >= 0 {
+			continue
+		}
+		allowed, reason, aErr := storageClassAllowsExpansion(ctx, r.Client, pvc.Spec.StorageClassName)
+		if aErr != nil {
+			return fmt.Errorf("could not check StorageClass expansion support for PVC %s: %w", pvc.Name, aErr)
+		}
+		if !allowed {
+			blockedReason = reason
+			log.Info("PVC below desired size but StorageClass does not support expansion", "ag", ag.Name, "pvc", pvc.Name, "reason", reason)
+			continue
+		}
+		patch := client.MergeFrom(pvc.DeepCopy())
+		pvc.Spec.Resources.Requests[corev1.ResourceStorage] = desired
+		if err := r.Patch(ctx, pvc, patch); err != nil {
+			return fmt.Errorf("could not patch PVC %s size: %w", pvc.Name, err)
+		}
+		log.Info("Patched PVC size", "ag", ag.Name, "pvc", pvc.Name, "size", desired.String())
+		resizing = true
+	}
+
+	patch := client.MergeFrom(ag.DeepCopy())
+	switch {
+	case blockedReason != "":
+		apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+			Type:               "StorageResizing",
+			Status:             metav1.ConditionFalse,
+			Reason:             "ExpansionUnsupported",
+			Message:            blockedReason,
+			ObservedGeneration: ag.Generation,
+			LastTransitionTime: metav1.Now(),
+		})
+	case resizing:
+		apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+			Type:               "StorageResizing",
+			Status:             metav1.ConditionTrue,
+			Reason:             "ResizeInProgress",
+			Message:            fmt.Sprintf("Growing PVCs to %s", desired.String()),
+			ObservedGeneration: ag.Generation,
+			LastTransitionTime: metav1.Now(),
+		})
+	default:
+		apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+			Type:               "StorageResizing",
+			Status:             metav1.ConditionFalse,
+			Reason:             "ResizeComplete",
+			ObservedGeneration: ag.Generation,
+			LastTransitionTime: metav1.Now(),
+		})
+	}
+	return r.Status().Patch(ctx, ag, patch)
 }
 
 // certExpiryWarningWindow is the lead time before certificate expiry at which

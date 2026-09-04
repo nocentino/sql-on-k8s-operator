@@ -22,7 +22,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
 )
@@ -37,7 +39,7 @@ var _ = Describe("SQLServerAvailabilityGroup Webhook", func() {
 
 	BeforeEach(func() {
 		ctx = context.Background()
-		validator = SQLServerAvailabilityGroupCustomValidator{}
+		validator = SQLServerAvailabilityGroupCustomValidator{Client: k8sClient}
 		obj = &sqlv1alpha1.SQLServerAvailabilityGroup{
 			Spec: sqlv1alpha1.SQLServerAvailabilityGroupSpec{
 				AGName:      "AG1",
@@ -119,6 +121,41 @@ var _ = Describe("SQLServerAvailabilityGroup Webhook", func() {
 		})
 		It("rejects replica removal", func() {
 			obj.Spec.Replicas = obj.Spec.Replicas[:2]
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+		})
+		It("rejects dataVolumeSize decrease", func() {
+			obj.Spec.Storage.DataVolumeSize = resource.MustParse("5Gi")
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+		})
+		It("accepts dataVolumeSize increase when the StorageClass allows expansion", func() {
+			allow := true
+			sc := &storagev1.StorageClass{
+				ObjectMeta:           metav1.ObjectMeta{Name: "ag-expandable-sc"},
+				Provisioner:          "example.com/fake",
+				AllowVolumeExpansion: &allow,
+			}
+			Expect(k8sClient.Create(ctx, sc)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, sc) })
+
+			oldObj.Spec.Storage.StorageClassName = &sc.Name
+			obj.Spec.Storage.StorageClassName = &sc.Name
+			obj.Spec.Storage.DataVolumeSize = resource.MustParse("20Gi")
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+		It("rejects dataVolumeSize increase when the StorageClass does not allow expansion", func() {
+			sc := &storagev1.StorageClass{
+				ObjectMeta:  metav1.ObjectMeta{Name: "ag-fixed-sc"},
+				Provisioner: "example.com/fake",
+			}
+			Expect(k8sClient.Create(ctx, sc)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, sc) })
+
+			oldObj.Spec.Storage.StorageClassName = &sc.Name
+			obj.Spec.Storage.StorageClassName = &sc.Name
+			obj.Spec.Storage.DataVolumeSize = resource.MustParse("20Gi")
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 		})

@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -37,7 +38,7 @@ var sqlserverinstancelog = logf.Log.WithName("sqlserverinstance-resource")
 // rejection prevents silent drift that the reconciler cannot recover from.
 func SetupSQLServerInstanceWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &sqlv1alpha1.SQLServerInstance{}).
-		WithValidator(&SQLServerInstanceCustomValidator{}).
+		WithValidator(&SQLServerInstanceCustomValidator{Client: mgr.GetClient()}).
 		Complete()
 }
 
@@ -47,7 +48,9 @@ func SetupSQLServerInstanceWebhookWithManager(mgr ctrl.Manager) error {
 // SQLServerInstance CRD. CRD OpenAPI schema covers required fields and basic
 // patterns; this webhook covers cross-field and immutable-field rules that
 // cannot be expressed in the schema.
-type SQLServerInstanceCustomValidator struct{}
+type SQLServerInstanceCustomValidator struct {
+	Client client.Client
+}
 
 var sqlInstanceGK = schema.GroupKind{Group: "sql.mssql.microsoft.com", Kind: "SQLServerInstance"}
 
@@ -62,9 +65,11 @@ func (v *SQLServerInstanceCustomValidator) ValidateCreate(_ context.Context, obj
 }
 
 // ValidateUpdate rejects mutations to fields that the controller cannot safely
-// reconcile on a live instance (e.g., storage size or class changes require
-// PVC recreation; edition changes require a SQL Server reinstall).
-func (v *SQLServerInstanceCustomValidator) ValidateUpdate(_ context.Context, oldObj, newObj *sqlv1alpha1.SQLServerInstance) (admission.Warnings, error) {
+// reconcile on a live instance (edition changes require a SQL Server reinstall;
+// storageClassName changes require PVC recreation). dataVolumeSize may increase
+// when the bound StorageClass supports online expansion; decreases are always
+// rejected.
+func (v *SQLServerInstanceCustomValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *sqlv1alpha1.SQLServerInstance) (admission.Warnings, error) {
 	sqlserverinstancelog.Info("Validate update", "name", newObj.GetName())
 	errs := validateInstanceSpec(newObj)
 
@@ -78,9 +83,9 @@ func (v *SQLServerInstanceCustomValidator) ValidateUpdate(_ context.Context, old
 		errs = append(errs, field.Forbidden(field.NewPath("spec", "storage", "storageClassName"),
 			"storageClassName is immutable after creation"))
 	}
-	if !oldS.Storage.DataVolumeSize.Equal(newS.Storage.DataVolumeSize) {
-		errs = append(errs, field.Forbidden(field.NewPath("spec", "storage", "dataVolumeSize"),
-			"dataVolumeSize is immutable after creation; PVC expansion is not yet supported"))
+	if fErr := validateDataVolumeSizeChange(ctx, v.Client, newS.Storage.StorageClassName,
+		oldS.Storage.DataVolumeSize, newS.Storage.DataVolumeSize, field.NewPath("spec", "storage", "dataVolumeSize")); fErr != nil {
+		errs = append(errs, fErr)
 	}
 	if !accessModesEqual(oldS.Storage.AccessModes, newS.Storage.AccessModes) {
 		errs = append(errs, field.Forbidden(field.NewPath("spec", "storage", "accessModes"),

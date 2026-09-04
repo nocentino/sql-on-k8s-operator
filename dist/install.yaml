@@ -1299,6 +1299,14 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - storageclasses
+  verbs:
+  - get
+  - list
+  - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -1583,7 +1591,7 @@ spec:
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         command:
         - /manager
-        image: nocentino/sql-on-k8s-operator:v0.45
+        image: nocentino/sql-on-k8s-operator:v0.46
         imagePullPolicy: IfNotPresent
         livenessProbe:
           httpGet:

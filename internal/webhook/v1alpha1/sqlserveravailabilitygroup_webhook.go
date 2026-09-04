@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -44,7 +45,7 @@ var agNameRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // clusterType, removing replicas).
 func SetupSQLServerAvailabilityGroupWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &sqlv1alpha1.SQLServerAvailabilityGroup{}).
-		WithValidator(&SQLServerAvailabilityGroupCustomValidator{}).
+		WithValidator(&SQLServerAvailabilityGroupCustomValidator{Client: mgr.GetClient()}).
 		Complete()
 }
 
@@ -52,7 +53,9 @@ func SetupSQLServerAvailabilityGroupWebhookWithManager(mgr ctrl.Manager) error {
 
 // SQLServerAvailabilityGroupCustomValidator enforces admission-time invariants
 // for the SQLServerAvailabilityGroup CRD.
-type SQLServerAvailabilityGroupCustomValidator struct{}
+type SQLServerAvailabilityGroupCustomValidator struct {
+	Client client.Client
+}
 
 var sqlAGGK = schema.GroupKind{Group: "sql.mssql.microsoft.com", Kind: "SQLServerAvailabilityGroup"}
 
@@ -69,7 +72,9 @@ func (v *SQLServerAvailabilityGroupCustomValidator) ValidateCreate(_ context.Con
 // ValidateUpdate rejects mutations that the reconciler cannot safely apply to
 // a running AG: renaming the AG, switching cluster types, changing storage
 // topology, or removing replicas (which requires explicit scale-down handling).
-func (v *SQLServerAvailabilityGroupCustomValidator) ValidateUpdate(_ context.Context, oldObj, newObj *sqlv1alpha1.SQLServerAvailabilityGroup) (admission.Warnings, error) {
+// dataVolumeSize may increase when the bound StorageClass supports online
+// expansion; decreases are always rejected.
+func (v *SQLServerAvailabilityGroupCustomValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *sqlv1alpha1.SQLServerAvailabilityGroup) (admission.Warnings, error) {
 	sqlserveravailabilitygrouplog.Info("Validate update", "name", newObj.GetName())
 	errs := validateAGSpec(newObj)
 
@@ -91,9 +96,9 @@ func (v *SQLServerAvailabilityGroupCustomValidator) ValidateUpdate(_ context.Con
 		errs = append(errs, field.Forbidden(field.NewPath("spec", "storage", "storageClassName"),
 			"storageClassName is immutable after creation"))
 	}
-	if !oldS.Storage.DataVolumeSize.Equal(newS.Storage.DataVolumeSize) {
-		errs = append(errs, field.Forbidden(field.NewPath("spec", "storage", "dataVolumeSize"),
-			"dataVolumeSize is immutable after creation"))
+	if fErr := validateDataVolumeSizeChange(ctx, v.Client, newS.Storage.StorageClassName,
+		oldS.Storage.DataVolumeSize, newS.Storage.DataVolumeSize, field.NewPath("spec", "storage", "dataVolumeSize")); fErr != nil {
+		errs = append(errs, fErr)
 	}
 	if !accessModesEqual(oldS.Storage.AccessModes, newS.Storage.AccessModes) {
 		errs = append(errs, field.Forbidden(field.NewPath("spec", "storage", "accessModes"),

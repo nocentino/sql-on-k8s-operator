@@ -22,7 +22,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
 )
@@ -37,7 +39,7 @@ var _ = Describe("SQLServerInstance Webhook", func() {
 
 	BeforeEach(func() {
 		ctx = context.Background()
-		validator = SQLServerInstanceCustomValidator{}
+		validator = SQLServerInstanceCustomValidator{Client: k8sClient}
 		obj = &sqlv1alpha1.SQLServerInstance{
 			Spec: sqlv1alpha1.SQLServerInstanceSpec{
 				Image:   "mcr.microsoft.com/mssql/server:2022-latest",
@@ -78,8 +80,54 @@ var _ = Describe("SQLServerInstance Webhook", func() {
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 		})
-		It("rejects dataVolumeSize change", func() {
+		It("rejects dataVolumeSize change when no StorageClass can be resolved", func() {
 			obj.Spec.Storage.DataVolumeSize = resource.MustParse("20Gi")
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+		})
+		It("accepts dataVolumeSize increase when the StorageClass allows expansion", func() {
+			allow := true
+			sc := &storagev1.StorageClass{
+				ObjectMeta:           metav1.ObjectMeta{Name: "expandable-sc"},
+				Provisioner:          "example.com/fake",
+				AllowVolumeExpansion: &allow,
+			}
+			Expect(k8sClient.Create(ctx, sc)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, sc) })
+
+			oldObj.Spec.Storage.StorageClassName = &sc.Name
+			obj.Spec.Storage.StorageClassName = &sc.Name
+			obj.Spec.Storage.DataVolumeSize = resource.MustParse("20Gi")
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+		})
+		It("rejects dataVolumeSize increase when the StorageClass does not allow expansion", func() {
+			sc := &storagev1.StorageClass{
+				ObjectMeta:  metav1.ObjectMeta{Name: "fixed-sc"},
+				Provisioner: "example.com/fake",
+			}
+			Expect(k8sClient.Create(ctx, sc)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, sc) })
+
+			oldObj.Spec.Storage.StorageClassName = &sc.Name
+			obj.Spec.Storage.StorageClassName = &sc.Name
+			obj.Spec.Storage.DataVolumeSize = resource.MustParse("20Gi")
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+		})
+		It("rejects dataVolumeSize decrease even when the StorageClass allows expansion", func() {
+			allow := true
+			sc := &storagev1.StorageClass{
+				ObjectMeta:           metav1.ObjectMeta{Name: "expandable-sc-2"},
+				Provisioner:          "example.com/fake",
+				AllowVolumeExpansion: &allow,
+			}
+			Expect(k8sClient.Create(ctx, sc)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, sc) })
+
+			oldObj.Spec.Storage.StorageClassName = &sc.Name
+			obj.Spec.Storage.StorageClassName = &sc.Name
+			obj.Spec.Storage.DataVolumeSize = resource.MustParse("5Gi")
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 		})

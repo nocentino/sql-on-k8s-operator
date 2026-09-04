@@ -12,6 +12,7 @@ For a detailed introduction to see [Introducing sql-on-k8s-operator](https://www
 - [Overview](#overview)
 - [Quick Start](#quick-start)
 - [Automatic Failover](#automatic-failover)
+- [Volume Expansion](#volume-expansion)
 - [Admission Webhooks](#admission-webhooks)
 - [API Reference](#api-reference)
 - [Testing Failover](#testing-failover)
@@ -324,6 +325,30 @@ Average wall-clock time from initiation to all replicas HEALTHY + SYNCHRONIZED (
 
 Planned failover completes the role switch in seconds; the bulk of the time is the demoted replica restarting and re-synchronizing. Unplanned failover adds the 30 s `failoverThresholdSeconds` wait plus the 41104 recovery path (ALTER AG OFFLINE + bilateral endpoint restart).
 
+## Volume Expansion
+
+When the bound StorageClass supports it (`allowVolumeExpansion: true`), the operator can grow a running `SQLServerInstance` or `SQLServerAvailabilityGroup`'s data volume in place:
+
+```bash
+kubectl patch sqlag mssql-ag --type=merge -p '{"spec":{"storage":{"dataVolumeSize":"25Gi"}}}'
+```
+
+**Admission time:** the validating webhook allows `spec.storage.dataVolumeSize` to increase only when the bound StorageClass (explicit `storageClassName`, or the cluster's default StorageClass when unset) has `allowVolumeExpansion: true`. Decreases are always rejected — Kubernetes cannot shrink a PVC.
+
+**Reconcile time:** on every reconcile the operator compares each replica's PVC size against `spec.storage.dataVolumeSize` and patches `spec.resources.requests.storage` directly on any PVC that is smaller than desired. This is a defense-in-depth check independent of the webhook (which is not enabled by the bundled `dist/install.yaml` — see [Admission Webhooks](#admission-webhooks)): if the bound StorageClass doesn't support expansion, the operator does not attempt the patch and instead surfaces a `StorageResizing=False` condition with reason `ExpansionUnsupported`. For a `SQLServerAvailabilityGroup`, every replica's PVC is patched — there is no rolling/staged resize; all replicas grow together.
+
+**Status:** `status.conditions[type=StorageResizing]` reflects progress:
+
+| Status | Reason | Meaning |
+|---|---|---|
+| `True` | `ResizeInProgress` | At least one PVC has been patched to the new size and the CSI driver is (or has just finished) expanding it |
+| `False` | `ResizeComplete` | All PVCs are at or above the desired size |
+| `False` | `ExpansionUnsupported` | Desired size exceeds at least one PVC's current size, but the bound StorageClass does not support expansion — message explains why |
+
+Most modern CSI drivers (Azure Disk, Portworx, Ceph RBD) support `ExpandInUsePersistentVolumes`: the filesystem grows online with zero pod restarts, as observed with Portworx (`px-csi-mssql`) on AKS — all three AG replicas grew from 20Gi to 25Gi in under 20 seconds with no interruption to the running AG. If your CSI driver instead requires a pod restart to finish the resize (PVC condition `FileSystemResizePending`), restart the pod manually (`kubectl delete pod ...`); for an AG primary, a planned failover first (see [Automatic Failover](#automatic-failover)) keeps this a zero-downtime operation.
+
+**Known limitation:** the StatefulSet's `volumeClaimTemplates` field is immutable and is intentionally left untouched — the CR spec is the source of truth for *existing* PVCs, which are resized directly. A *new* replica added later (e.g. scaling an AG from 3 to 4 replicas) would still get the StatefulSet template's original size; recreating the StatefulSet (`kubectl delete sts <name> --cascade=orphan`, then let the operator recreate it) picks up the current spec size for any new replica.
+
 ## Admission Webhooks
 
 When deployed via `make deploy` (or any kustomize overlay that includes `config/webhook` and `config/certmanager`), the operator runs a **validating admission webhook** for both CRDs. The webhook rejects mutations that the reconciler cannot safely apply to a live resource and enforces cross-field invariants that the CRD OpenAPI schema cannot express.
@@ -335,7 +360,8 @@ When deployed via `make deploy` (or any kustomize overlay that includes `config/
 | `spec.agName` | Renaming a live AG requires `ALTER AVAILABILITY GROUP MODIFY NAME`, which is not supported by the reconciler |
 | `spec.clusterType` | Switching `NONE`\u2194`EXTERNAL` on a running AG silently breaks failover and listener behaviour |
 | `spec.edition` | A SQL Server edition change requires a full reinstall of the binary |
-| `spec.storage.storageClassName` / `dataVolumeSize` / `accessModes` | PVC recreation is not supported in v1alpha1 |
+| `spec.storage.storageClassName` / `accessModes` | PVC recreation is not supported in v1alpha1 |
+| `spec.storage.dataVolumeSize` | Decreases are always rejected (Kubernetes cannot shrink a PVC); increases are accepted when the bound StorageClass supports expansion — see [Volume Expansion](#volume-expansion) |
 
 **Other checks:**
 
@@ -345,7 +371,7 @@ When deployed via `make deploy` (or any kustomize overlay that includes `config/
 - `listener.port` must be in 1\u201365535 when specified.
 - `saPasswordSecretRef.name` and `.key` are both required.
 
-`SQLServerInstance` is validated with the same pattern: `edition`, `storage.storageClassName`, `storage.dataVolumeSize`, and `storage.accessModes` are immutable after creation.
+`SQLServerInstance` is validated with the same pattern: `edition`, `storage.storageClassName`, and `storage.accessModes` are immutable after creation; `storage.dataVolumeSize` may only increase, gated on StorageClass expansion support (see [Volume Expansion](#volume-expansion)).
 
 Webhook certificates are provisioned by cert-manager (see `config/certmanager/`) and injected into the `ValidatingWebhookConfiguration` via the standard `cert-manager.io/inject-ca-from` annotation. The webhook is not enabled by the bundled `dist/install.yaml`; use the kustomize overlay if you want admission-time validation.
 

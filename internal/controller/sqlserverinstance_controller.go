@@ -99,6 +99,11 @@ func (r *SQLServerInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, fmt.Errorf("could not reconcile PV reclaim policy: %w", err)
 	}
 
+	// --- 4b. Reconcile PVC size (online volume expansion) ---
+	if err := r.reconcilePVCSize(ctx, instance); err != nil {
+		return ctrl.Result{}, fmt.Errorf("could not reconcile PVC size: %w", err)
+	}
+
 	// --- 5. Update status ---
 	if err := r.updateStatus(ctx, instance); err != nil {
 		return ctrl.Result{}, fmt.Errorf("could not update status: %w", err)
@@ -681,6 +686,86 @@ func (r *SQLServerInstanceReconciler) reconcilePVCReclaimPolicy(ctx context.Cont
 		log.Info("Patched PV reclaimPolicy", "cr", instance.Name, "namespace", instance.Namespace, "pv", pv.Name, "policy", desired)
 	}
 	return nil
+}
+
+// reconcilePVCSize grows the instance's data PVC in place when spec.storage.dataVolumeSize
+// exceeds the PVC's current request. Only increases are ever applied — Kubernetes cannot
+// shrink a bound PVC, and the validating webhook already rejects a spec decrease; this
+// reconciler-side check is defense in depth since the webhook is not enabled by the
+// bundled dist/install.yaml (see README).
+//
+// The StatefulSet's volumeClaimTemplates entry is intentionally left untouched: that field
+// is immutable on a live StatefulSet. The CR spec is the source of truth for the existing
+// PVC's size going forward; a future *new* replica created from a scaled-up STS would still
+// use the template's original size unless the StatefulSet is recreated (documented in the
+// README as a known limitation).
+func (r *SQLServerInstanceReconciler) reconcilePVCSize(ctx context.Context, instance *sqlv1alpha1.SQLServerInstance) error {
+	log := logf.FromContext(ctx)
+	desired := instance.Spec.Storage.DataVolumeSize
+	if desired.IsZero() {
+		return nil
+	}
+
+	pvcList := &corev1.PersistentVolumeClaimList{}
+	if err := r.List(ctx, pvcList, client.InNamespace(instance.Namespace)); err != nil {
+		return fmt.Errorf("could not list PVCs: %w", err)
+	}
+
+	namePrefix := "mssql-data-" + instance.Name + "-"
+	resizing := false
+	var blockedReason string
+	for i := range pvcList.Items {
+		pvc := &pvcList.Items[i]
+		if !strings.HasPrefix(pvc.Name, namePrefix) {
+			continue
+		}
+		current := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+		if current.Cmp(desired) >= 0 {
+			continue
+		}
+		allowed, reason, aErr := storageClassAllowsExpansion(ctx, r.Client, pvc.Spec.StorageClassName)
+		if aErr != nil {
+			return fmt.Errorf("could not check StorageClass expansion support for PVC %s: %w", pvc.Name, aErr)
+		}
+		if !allowed {
+			blockedReason = reason
+			log.Info("PVC below desired size but StorageClass does not support expansion", "cr", instance.Name, "pvc", pvc.Name, "reason", reason)
+			continue
+		}
+		patch := client.MergeFrom(pvc.DeepCopy())
+		pvc.Spec.Resources.Requests[corev1.ResourceStorage] = desired
+		if err := r.Patch(ctx, pvc, patch); err != nil {
+			return fmt.Errorf("could not patch PVC %s size: %w", pvc.Name, err)
+		}
+		log.Info("Patched PVC size", "cr", instance.Name, "pvc", pvc.Name, "size", desired.String())
+		resizing = true
+	}
+
+	patch := client.MergeFrom(instance.DeepCopy())
+	switch {
+	case blockedReason != "":
+		setCondition(&instance.Status.Conditions, metav1.Condition{
+			Type:    "StorageResizing",
+			Status:  metav1.ConditionFalse,
+			Reason:  "ExpansionUnsupported",
+			Message: blockedReason,
+		}, instance.Generation)
+	case resizing:
+		setCondition(&instance.Status.Conditions, metav1.Condition{
+			Type:    "StorageResizing",
+			Status:  metav1.ConditionTrue,
+			Reason:  "ResizeInProgress",
+			Message: fmt.Sprintf("Growing PVC to %s", desired.String()),
+		}, instance.Generation)
+	default:
+		setCondition(&instance.Status.Conditions, metav1.Condition{
+			Type:    "StorageResizing",
+			Status:  metav1.ConditionFalse,
+			Reason:  "ResizeComplete",
+			Message: "",
+		}, instance.Generation)
+	}
+	return r.Status().Patch(ctx, instance, patch)
 }
 
 // SetupWithManager sets up the controller with the Manager.
