@@ -150,6 +150,12 @@ On every reconcile the operator runs `EXEC sp_server_diagnostics` directly insid
 
 When the primary pod **is** `Ready` but `sp_server_diagnostics` reports a failure at or beyond the configured `healthThreshold`, the operator treats the pod as degraded and starts the same failover timer — exactly as if the pod had become `NotReady`.
 
+**Storage-loss detection**
+
+`sp_server_diagnostics`'s `io_subsystem` component cannot be used to detect storage failure: per Microsoft's documentation it only ever reports `clean` or `warning`, never `error` — it's diagnostic-only and excluded from the health check above. Instead, the readiness probe itself checks for storage-driven database failure directly: when the local replica is PRIMARY, the probe queries whether any AG database is in `SUSPECT`, `RECOVERY_PENDING`, `OFFLINE`, or `EMERGENCY` state (the states a lost/detached volume actually produces). If so, the probe fails, the pod goes `NotReady`, and Layer 1 takes over — the same path as a process crash. The liveness probe intentionally does **not** run this check: restarting the container cannot fix a storage failure, and doing so would destroy the errorlog needed to diagnose it.
+
+In practice, a full storage-backend outage (e.g. the underlying CSI driver going offline on a node) tends to hang SQL Server entirely rather than surface a clean `SUSPECT` state — both probes then simply time out, which Layer 1 already treats as `NotReady`. The database-state check is most valuable for a narrower failure: a single-file I/O error that SQL Server recovers from by taking just the affected database offline while the instance keeps responding.
+
 **Why both layers are needed:**
 
 | Failure scenario | K8s Ready | `sp_server_diagnostics` | Detected by |
@@ -237,6 +243,36 @@ When a failover is triggered the operator selects the best available synchronous
 1. Only replicas configured with `availabilityMode: SynchronousCommit` and `failoverMode: Automatic` are candidates (asynchronous replicas are never auto-promoted).
 2. A candidate reporting `synchronization_health_desc = HEALTHY` is preferred.
 3. If no candidate reports `HEALTHY` — normal after a primary crash, since `sys.dm_hadr_database_replica_states` reports `NOT SYNCHRONIZING` even for replicas that were synchronized — the operator falls back to the first reachable `SynchronousCommit`/`Automatic` replica.
+
+### Guaranteeing a synchronized failover target: `requiredSynchronizedSecondariesToCommit`
+
+By default, SQL Server can commit a transaction on the primary as soon as *any* configured number of synchronous secondaries acknowledge it — which is zero unless told otherwise. If the primary fails at a moment when no secondary happens to be caught up, `ALTER AVAILABILITY GROUP FAILOVER` is rejected with **error 41142** and the operator retries on the next reconcile rather than risk data loss.
+
+Setting `spec.requiredSynchronizedSecondariesToCommit: N` closes most of this gap — the same mechanism Pacemaker uses on Linux via `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT`. The primary will not acknowledge a commit until N synchronous secondaries have hardened the log, so a synchronized failover target almost always exists when the primary dies. The operator enforces the configured value on every reconcile once the AG is initialized (`status.requiredSynchronizedSecondariesToCommit` reflects the value last observed on the primary).
+
+```yaml
+spec:
+  clusterType: EXTERNAL
+  requiredSynchronizedSecondariesToCommit: 1   # recommended for 3+ synchronous replicas
+  replicas:
+    - name: primary
+      availabilityMode: SynchronousCommit
+      failoverMode: Automatic
+    - name: secondary-1
+      availabilityMode: SynchronousCommit
+      failoverMode: Automatic
+    - name: secondary-2
+      availabilityMode: SynchronousCommit
+      failoverMode: Automatic
+```
+
+**Trade-off:** if fewer than N synchronous secondaries are reachable (e.g. a 2-replica AG where the only secondary is down), the primary blocks new writes until one recovers. The webhook enforces `0 <= N <= (SynchronousCommit replicas - 1)` so misconfiguration is rejected at admission time rather than causing a surprise write stall.
+
+**Known limitation:** `requiredSynchronizedSecondariesToCommit` measurably reduces but does not deterministically eliminate the 41142 dead-end under a *compound* failure — a second primary failure landing while the operator is still mid-recovery from a first one (e.g. during the bilateral HADR endpoint restart for a stuck NOT SYNCHRONIZING secondary) can still leave every candidate unsynchronized. When this happens the operator does not fall back to `FORCE_FAILOVER_ALLOW_DATA_LOSS` — it surfaces a `FailoverBlocked` status condition (see below) and waits for manual intervention, the same behavior Pacemaker's `ag-helper` uses.
+
+### `FailoverBlocked` status condition
+
+If every failover candidate has rejected `ALTER AVAILABILITY GROUP FAILOVER` with error 41142 for longer than `failoverThresholdSeconds` + 5 minutes, the operator sets a `FailoverBlocked=True` condition on `status.conditions` with reason `AllCandidatesUnsynchronized`, so the stuck state is visible via `kubectl get sqlag` instead of only in operator logs. It is cleared (`False`, reason `FailoverSucceeded` or `PrimaryRecovered`) as soon as a failover succeeds or the recorded primary is confirmed healthy again. Manual recovery from a `FailoverBlocked=True` state — accepting data loss on whichever replica is most caught up — requires an out-of-band `ALTER AVAILABILITY GROUP [...] FORCE_FAILOVER_ALLOW_DATA_LOSS`; the operator will never issue this automatically.
 
 ### Failover DDL and external cluster authorization
 
@@ -351,6 +387,7 @@ Webhook certificates are provisioned by cert-manager (see `config/certmanager/`)
 | `automaticFailover.enabled` | bool | `true` | Promote a synchronous secondary automatically when the primary is unhealthy (requires `clusterType: EXTERNAL`) |
 | `automaticFailover.failoverThresholdSeconds` | int32 | `30` | Seconds the primary must be continuously unhealthy before an automatic failover is triggered (minimum 10) |
 | `automaticFailover.healthThreshold` | string | `system` | SQL Server internal health sensitivity: `system` (default), `resource`, or `query_processing` — see [Automatic Failover](#automatic-failover) |
+| `requiredSynchronizedSecondariesToCommit` | int32 | — | Sets `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT`; guarantees N synchronous secondaries have hardened the log before commit. Must be `<= (SynchronousCommit replicas - 1)`. See [Automatic Failover](#automatic-failover) |
 | `listener` | ListenerSpec | — | Read-write Service pointing at the current PRIMARY |
 | `readOnlyListener` | ListenerSpec | — | Read-only Service pointing at readable SECONDARY replicas |
 | `resources` | ResourceRequirements | — | CPU and memory requests/limits per replica |
