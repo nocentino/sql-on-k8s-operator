@@ -164,57 +164,27 @@ WHERE is_local = 1`)
 	})
 
 	Context("Remove Replica (scale down)", func() {
-		It("should allow scale-down to 2 replicas without data loss", func() {
-			primary := getAGPrimary("mssql-ag")
-
-			By("recording current row count before scale-down")
-			rowsBefore := countTestRows(primary)
-
-			By("applying 2-replica AG CR")
+		It("should reject removing a replica via the validating webhook", func() {
+			// Removing a replica is intentionally unsupported: dropping it from the AG,
+			// revoking its endpoint grant, and cleaning up its PVC are not automated by
+			// the reconciler. The webhook rejects the spec change so a user can't silently
+			// orphan a replica. See README "Immutable / restricted fields".
+			By("applying a 2-replica AG CR (removing secondary-2)")
 			f, err := os.CreateTemp("", "ag-2rep-*.yaml")
 			Expect(err).NotTo(HaveOccurred())
 			_, _ = f.WriteString(ag2ReplicaCRYAML)
 			f.Close()
 			cmd := exec.Command("kubectl", "apply", "-f", f.Name())
-			_, err = utils.Run(cmd)
+			out, err := utils.Run(cmd)
+			Expect(err).To(HaveOccurred(), "Expected webhook to reject replica removal, got: %s", out)
+			Expect(err.Error()).To(ContainSubstring("removing replicas is not supported"))
+
+			By("verifying the AG spec still has all 3 replicas")
+			cmd = exec.Command("kubectl", "get", "sqlag", "mssql-ag", "-n", agNamespace,
+				"-o", "jsonpath={.spec.replicas[*].name}")
+			specOut, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
-
-			By("waiting for StatefulSet to scale to 2 replicas")
-			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "sts", "mssql-ag", "-n", agNamespace,
-					"-o", "jsonpath={.status.readyReplicas}")
-				out, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(out).To(Equal("2"), "Expected 2 ready replicas, got: %s", out)
-			}, 5*time.Minute, 10*time.Second).Should(Succeed())
-
-			By("verifying primary is still serving writes after scale-down")
-			// Re-fetch primary since it may have changed
-			activePrimary := ""
-			for _, pod := range []string{"mssql-ag-0", "mssql-ag-1"} {
-				out, err := execSQL(pod, `SET NOCOUNT ON;
-SELECT rs.role_desc FROM sys.availability_groups ag
-JOIN sys.dm_hadr_availability_replica_states rs ON ag.group_id = rs.group_id
-WHERE ag.name = 'AG1' AND rs.is_local = 1`)
-				if err == nil && strings.TrimSpace(out) == "PRIMARY" {
-					activePrimary = pod
-					break
-				}
-			}
-			Expect(activePrimary).NotTo(BeEmpty(), "No primary found after scale-down")
-
-			By("validating no data loss after scale-down")
-			rowsAfter := countTestRows(activePrimary)
-			Expect(rowsAfter).To(Equal(rowsBefore),
-				fmt.Sprintf("Data loss: before=%d after=%d", rowsBefore, rowsAfter))
-
-			By("restoring 3-replica AG CR for subsequent tests")
-			f2, err := os.CreateTemp("", "ag-3rep-*.yaml")
-			Expect(err).NotTo(HaveOccurred())
-			_, _ = f2.WriteString(agCRYAML)
-			f2.Close()
-			cmd = exec.Command("kubectl", "apply", "-f", f2.Name())
-			_, _ = utils.Run(cmd)
+			Expect(strings.Fields(specOut)).To(HaveLen(3))
 		})
 	})
 })

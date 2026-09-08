@@ -116,12 +116,12 @@ func deployOperator(image string) {
 	Eventually(func(g Gomega) {
 		cmd := exec.Command("kubectl", "get", "pods",
 			"-l", "control-plane=controller-manager",
-			"-o", "jsonpath={.items[0].status.phase}",
+			"-o", "jsonpath={.items[0].status.containerStatuses[0].ready}",
 			"-n", "sql-on-k8s-operator-system")
 		out, err := utils.Run(cmd)
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(out).To(Equal("Running"))
-	}, 3*time.Minute, 5*time.Second).Should(Succeed(), "controller-manager pod never became Running")
+		g.Expect(out).To(Equal("true"))
+	}, 3*time.Minute, 5*time.Second).Should(Succeed(), "controller-manager pod never became Ready")
 }
 
 // teardownOperator undeploys the controller-manager and uninstalls CRDs.
