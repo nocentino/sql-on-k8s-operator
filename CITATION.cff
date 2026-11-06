@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "sql-on-k8s-operator"
+abstract: >
+  A Kubernetes operator for SQL Server on Linux that automates the full
+  lifecycle of standalone instances and Always On Availability Groups.
+authors:
+  - family-names: Nocentino
+    given-names: Anthony
+repository-code: "https://github.com/nocentino/sql-on-k8s-operator"
+license: AGPL-3.0-or-later
+date-released: 2026-11-06
