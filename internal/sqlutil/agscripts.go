@@ -314,15 +314,6 @@ type AGReplicaInput struct {
 	ReadableSecondary bool // when true, sets SECONDARY_ROLE(ALLOW_CONNECTIONS = ALL)
 }
 
-// AGExistsSQL returns a query whose result is 1 if the named AG exists, 0 otherwise.
-// Caller should check existence in Go before calling CreateAGSQL because
-// CREATE AVAILABILITY GROUP cannot be wrapped in a BEGIN...END control-flow block.
-func AGExistsSQL(agName string) string {
-	return fmt.Sprintf(
-		"SET NOCOUNT ON; SELECT COUNT(*) FROM sys.availability_groups WHERE name = '%s'",
-		escapeSQLString(agName))
-}
-
 // SecondaryCountSQL returns a query that counts the number of replicas that are
 // both in SECONDARY role AND actively CONNECTED, as seen from the primary.
 //
@@ -345,7 +336,7 @@ WHERE ag.name = '%s' AND rs.role_desc = 'SECONDARY' AND rs.connected_state_desc 
 // CreateAGSQL generates the T-SQL CREATE AVAILABILITY GROUP statement for the primary.
 // REPLICA ON N'<PodName>' uses @@SERVERNAME (short hostname); ENDPOINT_URL uses the FQDN.
 // NOTE: CREATE AVAILABILITY GROUP cannot appear inside a BEGIN...END block in SQL Server;
-// callers must guard idempotency using AGExistsSQL before invoking this.
+// callers must make sure the AG does not exist before running this.
 func CreateAGSQL(agName, clusterType string, replicas []AGReplicaInput, endpointPort int32) string {
 	if clusterType == "" {
 		clusterType = clusterTypeNone
