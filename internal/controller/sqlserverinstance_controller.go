@@ -179,6 +179,8 @@ func (r *SQLServerInstanceReconciler) reconcileStatefulSet(ctx context.Context, 
 	sts.Spec.Template.Spec.Containers[0].Resources = desired.Spec.Template.Spec.Containers[0].Resources
 	sts.Spec.Template.Spec.Containers[0].Env = desired.Spec.Template.Spec.Containers[0].Env
 	sts.Spec.Template.Spec.Containers[0].Ports = desired.Spec.Template.Spec.Containers[0].Ports
+	sts.Spec.Template.Spec.Containers[0].LivenessProbe = desired.Spec.Template.Spec.Containers[0].LivenessProbe
+	sts.Spec.Template.Spec.Containers[0].ReadinessProbe = desired.Spec.Template.Spec.Containers[0].ReadinessProbe
 	sts.Spec.Template.Spec.NodeSelector = desired.Spec.Template.Spec.NodeSelector
 	sts.Spec.Template.Spec.Tolerations = desired.Spec.Template.Spec.Tolerations
 	return r.Update(ctx, sts)
@@ -313,6 +315,9 @@ func (r *SQLServerInstanceReconciler) updateStatus(ctx context.Context, instance
 	return r.Status().Patch(ctx, instance, patch)
 }
 
+// instanceProbeScript is probeScript for instances, which may listen on a custom spec.port.
+const instanceProbeScript = `set -o pipefail; SQLCMDPASSWORD="${MSSQL_SA_PASSWORD}" /opt/mssql-tools18/bin/sqlcmd -S "localhost,${MSSQL_TCP_PORT:-1433}" -U sa -C -b -l 5 -t 5 -Q "SET NOCOUNT ON; SELECT 'PROBEOK'" 2>/dev/null | grep -q '^PROBEOK$'`
+
 // buildStatefulSet constructs the desired StatefulSet for a SQLServerInstance.
 func (r *SQLServerInstanceReconciler) buildStatefulSet(instance *sqlv1alpha1.SQLServerInstance) *appsv1.StatefulSet {
 	labels := map[string]string{
@@ -413,30 +418,24 @@ func (r *SQLServerInstanceReconciler) buildStatefulSet(instance *sqlv1alpha1.SQL
 							LivenessProbe: &corev1.Probe{
 								ProbeHandler: corev1.ProbeHandler{
 									Exec: &corev1.ExecAction{
-										Command: []string{
-											"/bin/bash", "-c",
-											`/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -Q "SELECT 1" -C -b 2>&1 | grep -q "1"`,
-										},
+										Command: []string{"/bin/bash", "-c", instanceProbeScript},
 									},
 								},
 								InitialDelaySeconds: 60,
 								PeriodSeconds:       30,
 								FailureThreshold:    5,
-								TimeoutSeconds:      10,
+								TimeoutSeconds:      15,
 							},
 							ReadinessProbe: &corev1.Probe{
 								ProbeHandler: corev1.ProbeHandler{
 									Exec: &corev1.ExecAction{
-										Command: []string{
-											"/bin/bash", "-c",
-											`/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -Q "SELECT 1" -C -b 2>&1 | grep -q "1"`,
-										},
+										Command: []string{"/bin/bash", "-c", instanceProbeScript},
 									},
 								},
 								InitialDelaySeconds: 30,
 								PeriodSeconds:       10,
 								FailureThreshold:    3,
-								TimeoutSeconds:      5,
+								TimeoutSeconds:      10,
 							},
 						},
 					},
@@ -663,10 +662,9 @@ func (r *SQLServerInstanceReconciler) reconcilePVCReclaimPolicy(ctx context.Cont
 		return fmt.Errorf("could not list PVCs: %w", err)
 	}
 
-	namePrefix := "mssql-data-" + instance.Name + "-"
 	for i := range pvcList.Items {
 		pvc := &pvcList.Items[i]
-		if !strings.HasPrefix(pvc.Name, namePrefix) {
+		if !isDataPVCFor(pvc.Name, instance.Name) {
 			continue
 		}
 		if pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
@@ -712,12 +710,11 @@ func (r *SQLServerInstanceReconciler) reconcilePVCSize(ctx context.Context, inst
 		return fmt.Errorf("could not list PVCs: %w", err)
 	}
 
-	namePrefix := "mssql-data-" + instance.Name + "-"
 	resizing := false
 	var blockedReason string
 	for i := range pvcList.Items {
 		pvc := &pvcList.Items[i]
-		if !strings.HasPrefix(pvc.Name, namePrefix) {
+		if !isDataPVCFor(pvc.Name, instance.Name) {
 			continue
 		}
 		current := pvc.Spec.Resources.Requests[corev1.ResourceStorage]

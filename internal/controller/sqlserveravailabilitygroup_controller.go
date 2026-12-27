@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -430,7 +431,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileListenerService(ctx cont
 			// cannot accidentally route traffic to a secondary.
 			PublishNotReadyAddresses: true,
 			Ports: []corev1.ServicePort{
-				{Name: "mssql", Port: listenerPort, TargetPort: intstr.FromInt32(listenerPort)},
+				{Name: "mssql", Port: listenerPort, TargetPort: intstr.FromInt32(1433)},
 			},
 		},
 	}
@@ -487,7 +488,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileReadOnlyListenerService(
 			// read-only clients.
 			PublishNotReadyAddresses: true,
 			Ports: []corev1.ServicePort{
-				{Name: "mssql", Port: listenerPort, TargetPort: intstr.FromInt32(listenerPort)},
+				{Name: "mssql", Port: listenerPort, TargetPort: intstr.FromInt32(1433)},
 			},
 		},
 	}
@@ -1730,37 +1731,12 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 	}
 
 	notSyncPods := r.queryNotSynchronizingPods(ctx, ag, exec, saPassword)
+	if r.clearRecoveredReplicas(ag, notSyncPods) {
+		r.clearReplicaRecoveryFailed(ctx, ag)
+	}
 	if len(notSyncPods) == 0 {
 		return false, nil
 	}
-
-	// Clean up stale /notSyncStuck and /bilateralAttempts tracking keys for
-	// pods that recovered. A pod is considered recovered when it no longer
-	// appears in notSyncPods this cycle.
-	notSyncSet := make(map[string]struct{}, len(notSyncPods))
-	for _, p := range notSyncPods {
-		notSyncSet[p] = struct{}{}
-	}
-	prefix := ag.Namespace + "/" + ag.Name + "/"
-	r.reseatFirstFailureTime.Range(func(key, _ any) bool {
-		s, ok := key.(string)
-		if !ok || !strings.HasPrefix(s, prefix) {
-			return true
-		}
-		var pod string
-		switch {
-		case strings.HasSuffix(s, "/notSyncStuck"):
-			pod = strings.TrimSuffix(strings.TrimPrefix(s, prefix), "/notSyncStuck")
-		case strings.HasSuffix(s, "/bilateralAttempts"):
-			pod = strings.TrimSuffix(strings.TrimPrefix(s, prefix), "/bilateralAttempts")
-		default:
-			return true
-		}
-		if _, still := notSyncSet[pod]; !still {
-			r.reseatFirstFailureTime.Delete(key)
-		}
-		return true
-	})
 
 	for _, podName := range notSyncPods {
 		// Guard: never re-seat the primary. After a planned failover the
@@ -1955,6 +1931,42 @@ func (r *SQLServerAvailabilityGroupReconciler) clear41104Tracking(
 	cooldownKey := ag.Namespace + "/" + ag.Name + "/" + podName
 	r.reseatFirstFailureTime.Delete(cooldownKey)
 	r.reseatFirstFailureTime.Delete(cooldownKey + "/offlineRestart")
+}
+
+// clearRecoveredReplicas drops recovery state for HEALTHY replicas and reports whether all are HEALTHY.
+// Absence from notSyncPods alone is not recovery: a disconnected replica also drops out of that list.
+func (r *SQLServerAvailabilityGroupReconciler) clearRecoveredReplicas(
+	ag *sqlv1alpha1.SQLServerAvailabilityGroup, notSyncPods []string,
+) (allHealthy bool) {
+	allHealthy = len(ag.Status.ReplicaStatuses) > 0
+	for _, s := range ag.Status.ReplicaStatuses {
+		if s.SynchronizationState != "HEALTHY" || slices.Contains(notSyncPods, s.Name) {
+			allHealthy = false
+			continue
+		}
+		r.clear41104Tracking(ag, s.Name)
+		r.reseatFirstFailureTime.Delete(ag.Namespace + "/" + ag.Name + "/" + s.Name + "/notSyncStuck")
+		r.reseatFirstFailureTime.Delete(bilateralAttemptsKey(ag, s.Name))
+	}
+	return allHealthy
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) clearReplicaRecoveryFailed(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup,
+) {
+	if !apimeta.IsStatusConditionTrue(ag.Status.Conditions, "ReplicaRecoveryFailed") {
+		return
+	}
+	patch := client.MergeFrom(ag.DeepCopy())
+	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+		Type:               "ReplicaRecoveryFailed",
+		Status:             metav1.ConditionFalse,
+		Reason:             "ReplicasHealthy",
+		ObservedGeneration: ag.Generation,
+	})
+	if err := r.Status().Patch(ctx, ag, patch); err != nil {
+		logf.FromContext(ctx).Info("Could not clear ReplicaRecoveryFailed condition", "err", err)
+	}
 }
 
 // bilateralAttemptsKey is the sync.Map key used for tracking bilateral HADR
@@ -2705,10 +2717,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcilePVCReclaimPolicy(ctx con
 		return fmt.Errorf("could not list PVCs: %w", err)
 	}
 
-	namePrefix := "mssql-data-" + ag.Name + "-"
 	for i := range pvcList.Items {
 		pvc := &pvcList.Items[i]
-		if !strings.HasPrefix(pvc.Name, namePrefix) {
+		if !isDataPVCFor(pvc.Name, ag.Name) {
 			continue
 		}
 		if pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
@@ -2754,12 +2765,11 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcilePVCSize(ctx context.Cont
 		return fmt.Errorf("could not list PVCs: %w", err)
 	}
 
-	namePrefix := "mssql-data-" + ag.Name + "-"
 	resizing := false
 	var blockedReason string
 	for i := range pvcList.Items {
 		pvc := &pvcList.Items[i]
-		if !strings.HasPrefix(pvc.Name, namePrefix) {
+		if !isDataPVCFor(pvc.Name, ag.Name) {
 			continue
 		}
 		current := pvc.Spec.Resources.Requests[corev1.ResourceStorage]

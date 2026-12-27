@@ -197,6 +197,25 @@ var _ = Describe("SQLServerInstance Controller", func() {
 		Expect(c.ReadinessProbe.Exec).NotTo(BeNil())
 	})
 
+	It("replaces outdated probes on an existing StatefulSet", func() {
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		old := []string{"/bin/bash", "-c", "true"}
+		sts.Spec.Template.Spec.Containers[0].LivenessProbe.Exec.Command = old
+		sts.Spec.Template.Spec.Containers[0].ReadinessProbe.Exec.Command = old
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		c := sts.Spec.Template.Spec.Containers[0]
+		Expect(c.LivenessProbe.Exec.Command).To(ContainElement(instanceProbeScript))
+		Expect(c.ReadinessProbe.Exec.Command).To(ContainElement(instanceProbeScript))
+	})
+
 	It("creates a StatefulSet with a PVC template for mssql-data", func() {
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
 		Expect(err).NotTo(HaveOccurred())

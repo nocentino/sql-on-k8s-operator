@@ -18,6 +18,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 package controller
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -124,6 +127,90 @@ func TestClearFailoverBlockedCondition(t *testing.T) {
 	}
 	if cond.Reason != "FailoverSucceeded" {
 		t.Errorf("Reason = %q, want %q", cond.Reason, "FailoverSucceeded")
+	}
+}
+
+func TestInstanceProbeScript(t *testing.T) {
+	const sqlcmdPath = "/opt/mssql-tools18/bin/sqlcmd"
+	tests := []struct {
+		name, stub, port string
+		wantOK           bool
+	}{
+		{"healthy", `echo PROBEOK`, "", true},
+		{"uses the default port", `[ "$2" = "localhost,1433" ] && echo PROBEOK`, "", true},
+		{"uses a custom port", `[ "$2" = "localhost,1500" ] && echo PROBEOK`, "1500", true},
+		{"login timeout on stderr", `echo "ODBC Driver 18: Timeout error [258]" >&2; exit 1`, "", false},
+		{"error text on stdout", `echo "Msg 701, Level 17, State 123"; exit 1`, "", false},
+		{"non-zero exit after the sentinel", `echo PROBEOK; exit 1`, "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := filepath.Join(t.TempDir(), "sqlcmd")
+			if err := os.WriteFile(stub, []byte("#!/bin/bash\n"+tc.stub+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			script := strings.ReplaceAll(instanceProbeScript, sqlcmdPath, stub)
+			cmd := exec.Command("/bin/bash", "-c", script)
+			cmd.Env = append(os.Environ(), "MSSQL_SA_PASSWORD=x", "MSSQL_TCP_PORT="+tc.port)
+			if err := cmd.Run(); (err == nil) != tc.wantOK {
+				t.Errorf("probe error = %v, want success = %v", err, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestIsDataPVCFor(t *testing.T) {
+	tests := []struct {
+		pvc, cr string
+		want    bool
+	}{
+		{"mssql-data-mssql-0", "mssql", true},
+		{"mssql-data-mssql-ag-12", "mssql-ag", true},
+		{"mssql-data-mssql-ag-0", "mssql", false},
+		{"mssql-data-mssql-1-0", "mssql", false},
+		{"mssql-data-mssql-", "mssql", false},
+		{"other-mssql-0", "mssql", false},
+	}
+	for _, tc := range tests {
+		if got := isDataPVCFor(tc.pvc, tc.cr); got != tc.want {
+			t.Errorf("isDataPVCFor(%q, %q) = %v, want %v", tc.pvc, tc.cr, got, tc.want)
+		}
+	}
+}
+
+func TestClearRecoveredReplicas(t *testing.T) {
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "ns"},
+		Status: sqlv1alpha1.SQLServerAvailabilityGroupStatus{
+			ReplicaStatuses: []sqlv1alpha1.AGReplicaStatus{
+				{Name: "ag-0", SynchronizationState: "HEALTHY"},
+				{Name: "ag-1", SynchronizationState: "HEALTHY"},
+				{Name: "ag-2", SynchronizationState: ""},
+			},
+		},
+	}
+	r := &SQLServerAvailabilityGroupReconciler{}
+	for _, pod := range []string{"ag-1", "ag-2"} {
+		r.reseatFirstFailureTime.Store("ns/ag/"+pod+"/notSyncStuck", time.Now())
+		r.recordBilateralRestart(ag, pod)
+	}
+
+	if r.clearRecoveredReplicas(ag, nil) {
+		t.Error("allHealthy = true while ag-2 is unreachable")
+	}
+	if _, ok := r.reseatFirstFailureTime.Load("ns/ag/ag-1/notSyncStuck"); ok {
+		t.Error("stuck timer survived recovery of ag-1")
+	}
+	if _, ok := r.reseatFirstFailureTime.Load(bilateralAttemptsKey(ag, "ag-1")); ok {
+		t.Error("bilateral attempts survived recovery of ag-1")
+	}
+	if _, ok := r.reseatFirstFailureTime.Load(bilateralAttemptsKey(ag, "ag-2")); !ok {
+		t.Error("bilateral attempts were reset for unreachable ag-2")
+	}
+
+	ag.Status.ReplicaStatuses[2].SynchronizationState = "HEALTHY"
+	if !r.clearRecoveredReplicas(ag, nil) {
+		t.Error("allHealthy = false when every replica is HEALTHY")
 	}
 }
 
