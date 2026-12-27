@@ -296,6 +296,25 @@ func parseLocalReplicaState(stdout string) (LocalReplicaState, error) {
 	return LocalReplicaState{}, nil
 }
 
+// GetRevertProgress reports whether the pod has databases in REVERTING state and how much is left to undo.
+func (e *Executor) GetRevertProgress(ctx context.Context, namespace, podName, containerName, saPassword string) (remainingKB int64, reverting bool, err error) {
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, RevertProgressSQL())
+	if err != nil {
+		return 0, false, err
+	}
+	return parseRevertProgress(res.Stdout)
+}
+
+func parseRevertProgress(stdout string) (remainingKB int64, reverting bool, err error) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if fields := strings.Split(strings.TrimSpace(line), "|"); len(fields) == 3 && fields[0] == "REVERTING" {
+			remainingKB, err = strconv.ParseInt(fields[2], 10, 64)
+			return remainingKB, fields[1] != "0", err
+		}
+	}
+	return 0, false, fmt.Errorf("no revert progress in output %q", stdout)
+}
+
 // ResumeAfterRestart resumes the pod's AG databases and returns how many were suspended by a restart.
 func (e *Executor) ResumeAfterRestart(ctx context.Context, namespace, podName, containerName, saPassword string) (int, error) {
 	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, ResumeAfterRestartSQL())

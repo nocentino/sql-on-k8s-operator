@@ -448,6 +448,16 @@ WHERE ag.name = '%s'
 		escapeSQLString(agName), escapeSQLString(secondaryReplicaName))
 }
 
+// RevertProgressSQL returns "REVERTING|<databases>|<KB left to undo>" for the local replica.
+func RevertProgressSQL() string {
+	return `SET NOCOUNT ON;
+SELECT 'REVERTING|' + CAST(COUNT(DISTINCT drs.database_id) AS varchar(10)) + '|' + CAST(ISNULL(SUM(pc.cntr_value), 0) AS varchar(20))
+FROM sys.dm_hadr_database_replica_states drs
+LEFT JOIN sys.dm_os_performance_counters pc
+    ON pc.instance_name = DB_NAME(drs.database_id) AND pc.counter_name = 'Log remaining for undo'
+WHERE drs.is_local = 1 AND drs.synchronization_state_desc = 'REVERTING';`
+}
+
 // ResumeAfterRestartSQL resumes local AG databases and returns "RESUMED|<count>".
 //
 // SQL Server leaves them suspended after a restart. Databases an administrator

@@ -149,6 +149,18 @@ func TestActiveAutomaticSeedingSQL(t *testing.T) {
 	}
 }
 
+func TestParseRevertProgress(t *testing.T) {
+	if kb, reverting, err := parseRevertProgress("\n---\nREVERTING|1|208912\n"); kb != 208912 || !reverting || err != nil {
+		t.Errorf("reverting replica = %d, %v, %v", kb, reverting, err)
+	}
+	if _, reverting, err := parseRevertProgress("\n---\nREVERTING|0|0\n"); reverting || err != nil {
+		t.Errorf("idle replica = %v, %v", reverting, err)
+	}
+	if _, _, err := parseRevertProgress(""); err == nil {
+		t.Error("missing output must be an error")
+	}
+}
+
 func TestParseResumedCount(t *testing.T) {
 	if got, err := parseResumedCount("\n------\nRESUMED|2\n"); err != nil || got != 2 {
 		t.Errorf("parseResumedCount() = %d, %v; want 2", got, err)

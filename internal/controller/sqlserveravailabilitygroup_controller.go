@@ -1667,6 +1667,10 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			continue
 		}
 
+		if connected[podName] && r.isReverting(ctx, ag, exec, saPassword, podName) {
+			continue
+		}
+
 		if connected[podName] && !r.reseatDue(ag, podName, time.Now()) {
 			continue
 		}
@@ -1740,6 +1744,21 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 		}
 	}
 	return hadAny, nil
+}
+
+// isReverting reports whether the pod is undoing log the new primary never received. Dropping its
+// connection restarts the undo from the beginning, so the time it takes does not count as being stuck.
+func (r *SQLServerAvailabilityGroupReconciler) isReverting(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword, podName string,
+) bool {
+	remainingKB, reverting, err := exec.GetRevertProgress(ctx, ag.Namespace, podName, containerName, saPassword)
+	if err != nil || !reverting {
+		return false
+	}
+	r.reseatFirstFailureTime.Delete(ag.Namespace + "/" + ag.Name + "/" + podName + "/notSyncStuck")
+	logf.FromContext(ctx).Info("Secondary is reverting to the new primary's state; leaving it alone",
+		"pod", podName, "remainingKB", remainingKB)
+	return true
 }
 
 // handle41104 manages Msg 41104 failures ("The Availability Group resource manager
