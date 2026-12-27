@@ -68,9 +68,9 @@ var _ = Describe("buildMSSQLConf", func() {
 		Expect(out).NotTo(ContainSubstring("[somekey]"))
 	})
 
-	It("returns empty string for empty config", func() {
-		Expect(buildMSSQLConf(nil)).To(Equal(""))
-		Expect(buildMSSQLConf(map[string]string{})).To(Equal(""))
+	It("returns a loadable file for empty config", func() {
+		Expect(buildMSSQLConf(nil)).To(Equal("[network]\n"))
+		Expect(buildMSSQLConf(map[string]string{})).To(Equal("[network]\n"))
 	})
 })
 

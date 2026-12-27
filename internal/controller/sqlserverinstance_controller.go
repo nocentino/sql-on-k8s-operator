@@ -532,6 +532,10 @@ func (r *SQLServerInstanceReconciler) buildClusterIPService(instance *sqlv1alpha
 // output would otherwise trigger unnecessary ConfigMap Update calls on every
 // reconcile because Go map iteration order changes between runs.
 func buildMSSQLConf(conf map[string]string) string {
+	// SQL Server does not start with a file that has no section.
+	if len(conf) == 0 {
+		return "[network]\n"
+	}
 	sections := map[string][]string{}
 	var toplevel []string
 
