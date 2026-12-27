@@ -198,6 +198,20 @@ var _ = Describe("SQLServerAvailabilityGroup Controller", func() {
 		Expect(*sts.Spec.Replicas).To(BeEquivalentTo(2))
 	})
 
+	It("takes over restarts from a StatefulSet created by an older operator", func() {
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType}
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		Expect(sts.Spec.UpdateStrategy.Type).To(Equal(appsv1.OnDeleteStatefulSetStrategyType))
+	})
+
 	It("creates a StatefulSet with PodAntiAffinity set", func() {
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
 		Expect(err).NotTo(HaveOccurred())

@@ -181,25 +181,16 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 		return ctrl.Result{}, fmt.Errorf("could not reconcile AG StatefulSet: %w", err)
 	}
 
-	// 3. Reconcile headless service for pod DNS
-	if err := r.reconcileAGHeadlessService(ctx, ag); err != nil {
-		return ctrl.Result{}, fmt.Errorf("could not reconcile AG headless service: %w", err)
-	}
-
-	// 4. Reconcile listener services
-	if ag.Spec.Listener != nil {
-		if err := r.reconcileListenerService(ctx, ag); err != nil {
-			return ctrl.Result{}, fmt.Errorf("could not reconcile AG listener service: %w", err)
-		}
-	}
-	if ag.Spec.ReadOnlyListener != nil {
-		if err := r.reconcileReadOnlyListenerService(ctx, ag); err != nil {
-			return ctrl.Result{}, fmt.Errorf("could not reconcile AG read-only listener service: %w", err)
-		}
+	// 3-4. Reconcile the headless service (pod DNS) and the listener services
+	if err := r.reconcileAGServices(ctx, ag); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// 5. Bootstrap the AG (idempotent): certificates, endpoints, CREATE AG, JOIN
 	if !ag.Status.InitializationComplete {
+		if err := r.restartOutdatedBeforeBootstrap(ctx, ag); err != nil {
+			return ctrl.Result{}, fmt.Errorf("could not apply the new pod template: %w", err)
+		}
 		result, err := r.bootstrapAG(ctx, ag)
 		if err != nil {
 			log.Error(err, "AG bootstrap failed; will retry")
@@ -216,8 +207,18 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 	}
 
 	// 6. Update AG status (replica roles, sync states)
-	if err := r.updateAGStatus(ctx, ag); err != nil {
+	observations, err := r.updateAGStatus(ctx, ag)
+	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("could not update AG status: %w", err)
+	}
+
+	// 6a. Fence stale primaries, then apply pod template changes one replica at a time.
+	rolloutActed, rolloutPending, err := r.reconcileTopology(ctx, ag, observations)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("could not reconcile AG rollout: %w", err)
+	}
+	if rolloutActed {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
 	// 6b. Enforce REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT when configured.
@@ -291,12 +292,27 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 	// 5s gives the endpoint restart escalation logic (15s→secondary, 30s→bilateral)
 	// visibility into recovery progress and catches successful autonomous transitions
 	// (RESOLVING→SECONDARY) quickly without hammering SQL.
-	if hadResolving || hadNotSynchronizing {
+	if hadResolving || hadNotSynchronizing || rolloutPending {
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 	// Requeue periodically to keep status fresh; failover detection is event-driven
 	// via pod readiness watches (see SetupWithManager).
 	return ctrl.Result{RequeueAfter: 60 * time.Second}, nil
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) reconcileTopology(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation,
+) (acted, pending bool, err error) {
+	if !ag.Status.InitializationComplete {
+		return false, false, nil
+	}
+	saPassword, err := r.getSAPassword(ctx, ag)
+	if err != nil {
+		return false, false, err
+	}
+	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
+	fenceStalePrimaries(ctx, ag, exec, saPassword, observations)
+	return r.reconcileRollout(ctx, ag, exec, saPassword, observations)
 }
 
 // reconcileAGConfigMap ensures an mssql.conf ConfigMap with hadr.hadrenabled=1 exists.
@@ -360,7 +376,26 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileAGStatefulSet(ctx contex
 	sts.Spec.Template.Spec.Containers[0].ReadinessProbe = desired.Spec.Template.Spec.Containers[0].ReadinessProbe
 	sts.Spec.Template.Spec.NodeSelector = desired.Spec.Template.Spec.NodeSelector
 	sts.Spec.Template.Spec.Tolerations = desired.Spec.Template.Spec.Tolerations
+	sts.Spec.Template.Spec.TerminationGracePeriodSeconds = desired.Spec.Template.Spec.TerminationGracePeriodSeconds
+	sts.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
 	return r.Update(ctx, sts)
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) reconcileAGServices(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
+	if err := r.reconcileAGHeadlessService(ctx, ag); err != nil {
+		return fmt.Errorf("could not reconcile AG headless service: %w", err)
+	}
+	if ag.Spec.Listener != nil {
+		if err := r.reconcileListenerService(ctx, ag); err != nil {
+			return fmt.Errorf("could not reconcile AG listener service: %w", err)
+		}
+	}
+	if ag.Spec.ReadOnlyListener != nil {
+		if err := r.reconcileReadOnlyListenerService(ctx, ag); err != nil {
+			return fmt.Errorf("could not reconcile AG read-only listener service: %w", err)
+		}
+	}
+	return nil
 }
 
 // reconcileAGHeadlessService creates the headless Service for AG pod DNS.
@@ -1194,10 +1229,10 @@ func (r *SQLServerAvailabilityGroupReconciler) getOrCreateMasterKeyPassword(
 // updateAGStatus refreshes replica roles and sync state from all pods.
 // LastSeenPrimary is only updated for the replica that is currently PRIMARY
 // to avoid creating a constant status diff that would trigger a reconcile storm.
-func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
+func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) ([]replicaObservation, error) {
 	saPassword, err := r.getSAPassword(ctx, ag)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
 
@@ -1322,7 +1357,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 		})
 	}
 
-	return r.Status().Patch(ctx, ag, patch)
+	return observations, r.Status().Patch(ctx, ag, patch)
 }
 
 // buildAGStatefulSet constructs the StatefulSet for all AG replicas.
@@ -1337,6 +1372,8 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 		"app.kubernetes.io/managed-by": "sql-on-k8s-operator",
 	}
 	replicas := int32(len(ag.Spec.Replicas))
+	// Covers the preStop failover plus SQL Server's own shutdown.
+	gracePeriod := int64(120)
 	port := int32(1433)
 	endpointPort := ag.Spec.EndpointPort
 	if endpointPort == 0 {
@@ -1410,8 +1447,9 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 			Replicas:            &replicas,
 			ServiceName:         ag.Name + "-headless",
 			PodManagementPolicy: appsv1.ParallelPodManagement,
+			// The operator restarts pods itself (see reconcileRollout); Kubernetes cannot see AG synchronization.
 			UpdateStrategy: appsv1.StatefulSetUpdateStrategy{
-				Type: appsv1.RollingUpdateStatefulSetStrategyType,
+				Type: appsv1.OnDeleteStatefulSetStrategyType,
 			},
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
@@ -1423,6 +1461,8 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 					SecurityContext: &corev1.PodSecurityContext{
 						FSGroup: func() *int64 { g := int64(10001); return &g }(),
 					},
+					TerminationGracePeriodSeconds: &gracePeriod,
+
 					Affinity:     antiAffinity,
 					NodeSelector: ag.Spec.NodeSelector,
 					Tolerations:  ag.Spec.Tolerations,
@@ -2624,7 +2664,8 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		return ctrl.Result{}, err
 	}
 	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
-	actualPrimary, ambiguous := resolvePrimary(observeReplicas(ctx, ag, exec, saPassword))
+	observations := observeReplicas(ctx, ag, exec, saPassword)
+	actualPrimary, ambiguous := resolvePrimary(observations)
 	if ambiguous {
 		log.Info("Several replicas report PRIMARY with the same sequence number; not failing over")
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
@@ -2652,8 +2693,15 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
-	foRes, foErr := exec.ExecSQL(ctx, ag.Namespace, targetPod, containerName, saPassword,
-		sqlutil.FailoverSQL(ag.Spec.AGName))
+	var foRes sqlutil.ExecResult
+	var foErr error
+	// Fence only when the target is known to be ready, so a rejected failover cannot stop a working primary.
+	if actualPrimary == primaryPodName && switchoverTarget(ag, observations, primaryPodName) == targetPod {
+		foErr = switchover(ctx, ag, exec, saPassword, primaryPodName, targetPod, false)
+	} else {
+		foRes, foErr = exec.ExecSQL(ctx, ag.Namespace, targetPod, containerName, saPassword,
+			sqlutil.FailoverSQL(ag.Spec.AGName))
+	}
 	if foErr != nil {
 		if isUnsynchronizedError(foRes, foErr) {
 			log.Info("Failover target not synchronized (error 41142); will retry with another candidate next reconcile", "target", targetPod)

@@ -92,15 +92,24 @@ TARGET=$(/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -h -1 -W \
         SELECT TOP 1 ar.replica_server_name
         FROM sys.dm_hadr_availability_replica_states ars
         JOIN sys.availability_replicas ar ON ars.replica_id = ar.replica_id
-        WHERE ars.role_desc = 'SECONDARY'
+        JOIN sys.availability_groups ag ON ar.group_id = ag.group_id
+        WHERE ag.cluster_type_desc = 'EXTERNAL'
+          AND ar.availability_mode_desc = 'SYNCHRONOUS_COMMIT'
+          AND ars.role_desc = 'SECONDARY'
           AND ars.synchronization_health_desc = 'HEALTHY'
-          AND ars.connected_state_desc = 'CONNECTED'" \
+          AND ars.connected_state_desc = 'CONNECTED'
+        ORDER BY ar.replica_server_name" \
     2>/dev/null | head -1 | tr -d '[:space:]')
 if [ -z "$TARGET" ]; then exit 0; fi
 SVC="${HOSTNAME%-*}-headless"
-/opt/mssql-tools18/bin/sqlcmd -S "${TARGET}.${SVC},1433" -U sa -C \
-    -Q "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
-        ALTER AVAILABILITY GROUP [$AG_NAME] FAILOVER;" 2>/dev/null
+PROMOTE="EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes'; ALTER AVAILABILITY GROUP [$AG_NAME] FAILOVER;"
+REMOTE="${TARGET}.${SVC},1433"
+/opt/mssql-tools18/bin/sqlcmd -S "$REMOTE" -U sa -C -b -l 5 -t 5 -Q "SELECT 1" >/dev/null 2>&1 || exit 0
+# Promoting while this replica is still PRIMARY can leave two primaries.
+/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -l 5 -t 15 -Q "ALTER AVAILABILITY GROUP [$AG_NAME] OFFLINE;" >/dev/null 2>&1
+if ! /opt/mssql-tools18/bin/sqlcmd -S "$REMOTE" -U sa -C -b -l 5 -t 30 -Q "$PROMOTE" >/dev/null 2>&1; then
+    /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -l 5 -t 15 -Q "$PROMOTE" >/dev/null 2>&1
+fi
 exit 0
 `
 

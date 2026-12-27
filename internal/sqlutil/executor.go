@@ -258,6 +258,7 @@ type LocalReplicaState struct {
 	Connected     bool
 	Sequence      int64
 	FailoverReady bool
+	Databases     int
 }
 
 // GetLocalReplicaState queries the named pod for its own AG replica state.
@@ -272,12 +273,16 @@ func (e *Executor) GetLocalReplicaState(ctx context.Context, namespace, podName,
 func parseLocalReplicaState(stdout string) (LocalReplicaState, error) {
 	for line := range strings.SplitSeq(stdout, "\n") {
 		fields := strings.Split(strings.TrimSpace(line), "|")
-		if len(fields) != 6 || fields[0] != "REPLICA" {
+		if len(fields) != 7 || fields[0] != "REPLICA" {
 			continue
 		}
 		sequence, err := strconv.ParseInt(fields[4], 10, 64)
 		if err != nil {
 			return LocalReplicaState{}, fmt.Errorf("could not parse AG sequence number %q: %w", fields[4], err)
+		}
+		databases, err := strconv.Atoi(fields[6])
+		if err != nil {
+			return LocalReplicaState{}, fmt.Errorf("could not parse AG database count %q: %w", fields[6], err)
 		}
 		return LocalReplicaState{
 			Role:          fields[1],
@@ -285,6 +290,7 @@ func parseLocalReplicaState(stdout string) (LocalReplicaState, error) {
 			Connected:     fields[3] == "CONNECTED",
 			Sequence:      sequence,
 			FailoverReady: fields[5] == "1",
+			Databases:     databases,
 		}, nil
 	}
 	return LocalReplicaState{}, nil

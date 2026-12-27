@@ -418,7 +418,7 @@ BEGIN
 END`, escapeSQLString(agName), quotedAG, clusterType, quotedAG)
 }
 
-// LocalReplicaStateSQL returns one "REPLICA|role|health|connected|sequence|failover_ready" row for the local replica.
+// LocalReplicaStateSQL returns one "REPLICA|role|health|connected|sequence|failover_ready|databases" row.
 func LocalReplicaStateSQL(agName string) string {
 	return fmt.Sprintf(`SET NOCOUNT ON;
 SELECT 'REPLICA|' + ISNULL(rs.role_desc, '') + '|' + ISNULL(rs.synchronization_health_desc, '')
@@ -426,6 +426,8 @@ SELECT 'REPLICA|' + ISNULL(rs.role_desc, '') + '|' + ISNULL(rs.synchronization_h
     + '|' + CASE WHEN EXISTS (
         SELECT 1 FROM sys.dm_hadr_database_replica_cluster_states dcs
         WHERE dcs.replica_id = rs.replica_id AND dcs.is_failover_ready = 0) THEN '0' ELSE '1' END
+    + '|' + CAST((SELECT COUNT(*) FROM sys.availability_databases_cluster adc
+        WHERE adc.group_id = ag.group_id) AS varchar(10))
 FROM sys.availability_groups ag
 JOIN sys.dm_hadr_availability_replica_states rs ON ag.group_id = rs.group_id
 WHERE ag.name = '%s' AND rs.is_local = 1;`, escapeSQLString(agName))
