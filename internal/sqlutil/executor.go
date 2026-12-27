@@ -251,6 +251,45 @@ WHERE ag.name = '%s' AND rs.is_local = 1;`, escapeSQLString(agName))
 	return "", nil
 }
 
+// LocalReplicaState is a replica's own view of its AG membership; the zero value means it has not joined.
+type LocalReplicaState struct {
+	Role          string
+	Health        string
+	Connected     bool
+	Sequence      int64
+	FailoverReady bool
+}
+
+// GetLocalReplicaState queries the named pod for its own AG replica state.
+func (e *Executor) GetLocalReplicaState(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (LocalReplicaState, error) {
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, LocalReplicaStateSQL(agName))
+	if err != nil {
+		return LocalReplicaState{}, err
+	}
+	return parseLocalReplicaState(res.Stdout)
+}
+
+func parseLocalReplicaState(stdout string) (LocalReplicaState, error) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), "|")
+		if len(fields) != 6 || fields[0] != "REPLICA" {
+			continue
+		}
+		sequence, err := strconv.ParseInt(fields[4], 10, 64)
+		if err != nil {
+			return LocalReplicaState{}, fmt.Errorf("could not parse AG sequence number %q: %w", fields[4], err)
+		}
+		return LocalReplicaState{
+			Role:          fields[1],
+			Health:        fields[2],
+			Connected:     fields[3] == "CONNECTED",
+			Sequence:      sequence,
+			FailoverReady: fields[5] == "1",
+		}, nil
+	}
+	return LocalReplicaState{}, nil
+}
+
 // GetRequiredSyncSecondaries returns the AG's REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT.
 func (e *Executor) GetRequiredSyncSecondaries(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (int32, error) {
 	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, RequiredSyncSecondariesSQL(agName))

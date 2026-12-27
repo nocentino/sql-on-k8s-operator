@@ -135,6 +135,25 @@ func TestJoinDatabaseToAGAllowsHyphenatedDB(t *testing.T) {
 	}
 }
 
+func TestParseLocalReplicaState(t *testing.T) {
+	header := "\n----------\n"
+	got, err := parseLocalReplicaState(header + "REPLICA|SECONDARY|HEALTHY|CONNECTED|8589934596|1\n")
+	want := LocalReplicaState{Role: "SECONDARY", Health: "HEALTHY", Connected: true, Sequence: 8589934596, FailoverReady: true}
+	if err != nil || got != want {
+		t.Errorf("parseLocalReplicaState() = %+v, %v; want %+v", got, err, want)
+	}
+	got, err = parseLocalReplicaState(header + "REPLICA|RESOLVING|NOT_HEALTHY|DISCONNECTED|1|0")
+	if err != nil || got.Connected || got.FailoverReady {
+		t.Errorf("DISCONNECTED replica parsed as %+v, %v", got, err)
+	}
+	if got, err = parseLocalReplicaState(header); err != nil || got != (LocalReplicaState{}) {
+		t.Errorf("no rows parsed as %+v, %v; want the zero value", got, err)
+	}
+	if _, err = parseLocalReplicaState("REPLICA|PRIMARY|HEALTHY|CONNECTED|x|1"); err == nil {
+		t.Error("expected an error for a malformed sequence number")
+	}
+}
+
 func TestHasSQLError(t *testing.T) {
 	t.Run("nil-err-stdout-match", func(t *testing.T) {
 		res := ExecResult{Stdout: "Msg 41142, Level 16"}

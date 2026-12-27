@@ -519,20 +519,11 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileReadOnlyListenerService(
 //   - "readable-secondary" — a non-primary pod whose spec marks it as readableSecondary: true
 //   - "secondary"          — all other non-primary pods
 //
-// Primary detection uses the live SQL query result (replicaRoles map) first, then falls back
-// to ag.Status.PrimaryReplica so that secondary pod labeling still works even when the DMV
-// query returns an empty result on a secondary (e.g. when synchronization_health is NOT_HEALTHY).
-func (r *SQLServerAvailabilityGroupReconciler) reconcilePodLabels(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, replicaRoles map[string]string) error {
+// Primary detection uses ag.Status.PrimaryReplica, which updateAGStatus resolves from live SQL state.
+func (r *SQLServerAvailabilityGroupReconciler) reconcilePodLabels(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
 	log := logf.FromContext(ctx)
 
-	// Determine primary pod: prefer live SQL query result, fall back to status field.
 	primaryPod := ag.Status.PrimaryReplica
-	for podName, role := range replicaRoles {
-		if role == agRolePrimary {
-			primaryPod = podName
-			break
-		}
-	}
 
 	// Build a lookup from pod name → readableSecondary flag from the spec.
 	readableByPod := make(map[string]bool, len(ag.Spec.Replicas))
@@ -1222,21 +1213,20 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 	// Collect roles for all replicas in one pass so we can update pod labels atomically.
 	replicaRoles := make(map[string]string, len(ag.Spec.Replicas))
 	var statuses []sqlv1alpha1.AGReplicaStatus
-	foundPrimary := false
-	for i := range ag.Spec.Replicas {
-		podName := podNameForReplica(ag, i)
-		role, _ := exec.GetAGRole(ctx, ag.Namespace, podName, containerName, saPassword, ag.Spec.AGName)
-		syncState, _ := exec.GetAGSyncState(ctx, ag.Namespace, podName, containerName, saPassword, ag.Spec.AGName)
+	observations := observeReplicas(ctx, ag, exec, saPassword)
+	primary, ambiguous := resolvePrimary(observations)
+	foundPrimary := primary != ""
+	if foundPrimary {
+		ag.Status.PrimaryReplica = primary
+	}
+	for _, o := range observations {
+		podName, role := o.Pod, o.Role
 		replicaRoles[podName] = role
-		if role == agRolePrimary {
-			ag.Status.PrimaryReplica = podName
-			foundPrimary = true
-		}
 
 		// Only stamp LastSeenPrimary when this pod is the active primary.
 		// Preserving the previous value avoids an always-dirty patch.
 		var lastSeenPrimary *metav1.Time
-		if role == agRolePrimary {
+		if podName == primary {
 			now := metav1.Now()
 			lastSeenPrimary = &now
 		} else if prev, ok := existing[podName]; ok {
@@ -1246,7 +1236,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 		statuses = append(statuses, sqlv1alpha1.AGReplicaStatus{
 			Name:                 podName,
 			Role:                 role,
-			SynchronizationState: syncState,
+			SynchronizationState: o.Health,
 			Connected:            role != "",
 			LastSeenPrimary:      lastSeenPrimary,
 		})
@@ -1260,7 +1250,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 	// the new primary.
 	// Recover by identifying the unreachable pod as the inferred primary so that
 	// reconcileFailover can correctly detect the pod failure and start the timer.
-	if !foundPrimary && replicaRoles[ag.Status.PrimaryReplica] == agRoleSecondary {
+	if !foundPrimary && !ambiguous && replicaRoles[ag.Status.PrimaryReplica] == agRoleSecondary {
 		log := logf.FromContext(ctx)
 		unreachableCount := 0
 		for i := range ag.Spec.Replicas {
@@ -1284,7 +1274,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 
 	// Update pod labels so the listener and read-only Services route correctly.
 	// This is best-effort: a labelling failure should not prevent status from being saved.
-	if labelErr := r.reconcilePodLabels(ctx, ag, replicaRoles); labelErr != nil {
+	if labelErr := r.reconcilePodLabels(ctx, ag); labelErr != nil {
 		logf.FromContext(ctx).Error(labelErr, "Could not reconcile pod AG role labels")
 	}
 
@@ -1317,11 +1307,16 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 			LastTransitionTime: metav1.Now(),
 		})
 	} else {
+		reason, message := "NoPrimary", "No replica is currently serving as PRIMARY"
+		if ambiguous {
+			reason = "MultiplePrimaries"
+			message = "Several replicas report PRIMARY with the same AG sequence number; manual intervention required"
+		}
 		apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
 			Type:               sqlv1alpha1.ConditionAvailable,
 			Status:             metav1.ConditionFalse,
-			Reason:             "NoPrimary",
-			Message:            "No replica is currently serving as PRIMARY",
+			Reason:             reason,
+			Message:            message,
 			ObservedGeneration: ag.Generation,
 			LastTransitionTime: metav1.Now(),
 		})
@@ -2097,8 +2092,9 @@ func (r *SQLServerAvailabilityGroupReconciler) activeAutomaticSeeding(
 	var active []string
 	for line := range strings.SplitSeq(res.Stdout, "\n") {
 		s := strings.TrimSpace(line)
-		if s != "" {
-			active = append(active, s)
+		// sqlcmd prints a header and separator even when there are no rows.
+		if seed, ok := strings.CutPrefix(s, "SEED|"); ok {
+			active = append(active, seed)
 		}
 	}
 	return active
@@ -2192,28 +2188,35 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 	// "pods are reachable and none are PRIMARY" (genuine headless AG).
 	// Without this gate, mass unreachability incorrectly looks like a headless
 	// AG and triggers an unnecessary failover the moment SQL comes back.
+	observations := observeReplicas(ctx, ag, exec, saPassword)
 	reachablePeers := 0
-	for i := range ag.Spec.Replicas {
-		candidatePod := podNameForReplica(ag, i)
-		if candidatePod == primaryPodName {
-			continue
+	for _, o := range observations {
+		if o.Pod != primaryPodName && o.Reachable {
+			reachablePeers++
 		}
-		role, roleErr := exec.GetAGRole(ctx, ag.Namespace, candidatePod, containerName, saPassword, ag.Spec.AGName)
-		if roleErr != nil {
-			continue
+	}
+	actualPrimary, ambiguous := resolvePrimary(observations)
+	if ambiguous {
+		log.Info("Several replicas report PRIMARY with the same sequence number; not failing over")
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	}
+	if actualPrimary == primaryPodName {
+		return ctrl.Result{}, nil
+	}
+	if actualPrimary != "" {
+		log.Info("Correcting stale primary record; another pod is PRIMARY",
+			"old", primaryPodName, "new", actualPrimary)
+		ag.Status.PrimaryReplica = actualPrimary
+		ag.Status.PrimaryNotReadySince = nil
+		clearFailoverBlockedCondition(ag, "PrimaryRecovered")
+		if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
+			return ctrl.Result{}, fmt.Errorf("could not update primary record: %w", sErr)
 		}
-		reachablePeers++
-		if role == agRolePrimary {
-			log.Info("Correcting stale primary record; another pod is PRIMARY",
-				"old", primaryPodName, "new", candidatePod)
-			ag.Status.PrimaryReplica = candidatePod
-			ag.Status.PrimaryNotReadySince = nil
-			clearFailoverBlockedCondition(ag, "PrimaryRecovered")
-			if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
-				return ctrl.Result{}, fmt.Errorf("could not update primary record: %w", sErr)
-			}
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-		}
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	if hasHiddenPrimary(observations) {
+		log.Info("A secondary is still connected to a primary the operator cannot reach; not failing over")
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
 	if reachablePeers == 0 {
@@ -2241,12 +2244,17 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 		if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
 			log.Error(sErr, "Could not record headless AG start time")
 		}
+		// The original base has no timestamp, so diffing against it would never clear this one.
+		patch = client.MergeFrom(ag.DeepCopy())
 	}
 
-	targetPod, selErr := r.selectFailoverTarget(ctx, ag)
-	if selErr != nil || targetPod == "" {
-		log.Info("No eligible failover target for headless AG; will retry", "err", selErr)
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	targetPod := chooseHeadlessTarget(ag, observations, primaryPodName)
+	if targetPod == "" {
+		var selErr error
+		if targetPod, selErr = r.selectFailoverTarget(ctx, ag); selErr != nil || targetPod == "" {
+			log.Info("No eligible failover target for headless AG; will retry", "err", selErr)
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		}
 	}
 
 	foRes, foErr := exec.ExecSQL(ctx, ag.Namespace, targetPod, containerName, saPassword,
@@ -2616,27 +2624,22 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		return ctrl.Result{}, err
 	}
 	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
-	for i := range ag.Spec.Replicas {
-		candidatePod := podNameForReplica(ag, i)
-		if candidatePod == primaryPodName {
-			continue
+	actualPrimary, ambiguous := resolvePrimary(observeReplicas(ctx, ag, exec, saPassword))
+	if ambiguous {
+		log.Info("Several replicas report PRIMARY with the same sequence number; not failing over")
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	}
+	if actualPrimary != "" && actualPrimary != primaryPodName {
+		log.Info("Detected preStop-promoted primary; updating status and skipping automatic failover",
+			"newPrimary", actualPrimary, "formerPrimary", primaryPodName)
+		ag.Status.PrimaryReplica = actualPrimary
+		ag.Status.PrimaryNotReadySince = nil
+		ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
+		clearFailoverBlockedCondition(ag, "PreStopFailoverDetected")
+		if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
+			return ctrl.Result{}, fmt.Errorf("could not update status after detecting preStop failover: %w", sErr)
 		}
-		role, roleErr := exec.GetAGRole(ctx, ag.Namespace, candidatePod, containerName, saPassword, ag.Spec.AGName)
-		if roleErr != nil {
-			continue
-		}
-		if role == agRolePrimary {
-			log.Info("Detected preStop-promoted primary; updating status and skipping automatic failover",
-				"newPrimary", candidatePod, "formerPrimary", primaryPodName)
-			ag.Status.PrimaryReplica = candidatePod
-			ag.Status.PrimaryNotReadySince = nil
-			ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
-			clearFailoverBlockedCondition(ag, "PreStopFailoverDetected")
-			if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
-				return ctrl.Result{}, fmt.Errorf("could not update status after detecting preStop failover: %w", sErr)
-			}
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-		}
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
 	// Threshold exceeded and no peer is PRIMARY — select and promote the best synchronous secondary.

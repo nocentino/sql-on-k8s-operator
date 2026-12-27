@@ -418,11 +418,22 @@ BEGIN
 END`, escapeSQLString(agName), quotedAG, clusterType, quotedAG)
 }
 
+// LocalReplicaStateSQL returns one "REPLICA|role|health|connected|sequence|failover_ready" row for the local replica.
+func LocalReplicaStateSQL(agName string) string {
+	return fmt.Sprintf(`SET NOCOUNT ON;
+SELECT 'REPLICA|' + ISNULL(rs.role_desc, '') + '|' + ISNULL(rs.synchronization_health_desc, '')
+    + '|' + ISNULL(rs.connected_state_desc, '') + '|' + CAST(ISNULL(ag.sequence_number, 0) AS varchar(20))
+    + '|' + CASE WHEN EXISTS (
+        SELECT 1 FROM sys.dm_hadr_database_replica_cluster_states dcs
+        WHERE dcs.replica_id = rs.replica_id AND dcs.is_failover_ready = 0) THEN '0' ELSE '1' END
+FROM sys.availability_groups ag
+JOIN sys.dm_hadr_availability_replica_states rs ON ag.group_id = rs.group_id
+WHERE ag.name = '%s' AND rs.is_local = 1;`, escapeSQLString(agName))
+}
+
 // ActiveAutomaticSeedingSQL returns T-SQL (run on the primary) that lists the
-// AG databases for which an automatic seeding operation is currently in-flight
-// toward the named secondary replica. Rows are returned as "<dbname>|<state>"
-// where <state> is sys.dm_hadr_automatic_seeding.internal_state_desc
-// (INITIALIZING, WAITING_FOR_DATA, or RUNNING).
+// automatic seeding operations currently in-flight toward the named secondary
+// replica. Rows are returned as "SEED|<dbname>|<state>".
 //
 // Used to gate SET (ROLE = SECONDARY): issuing that command on a database that
 // is actively being seeded cancels the VDI restore (SQL Server internal reason
@@ -431,14 +442,15 @@ END`, escapeSQLString(agName), quotedAG, clusterType, quotedAG)
 // need to block a re-seat.
 func ActiveAutomaticSeedingSQL(agName, secondaryReplicaName string) string {
 	return fmt.Sprintf(`SET NOCOUNT ON;
-SELECT DB_NAME(s.database_id) + '|' + s.internal_state_desc
+SELECT 'SEED|' + ISNULL(adc.database_name, '?') + '|' + ISNULL(s.current_state, '?')
 FROM sys.dm_hadr_automatic_seeding s
-JOIN sys.availability_replicas ar ON s.replica_id = ar.replica_id
-JOIN sys.availability_groups ag ON ar.group_id = ag.group_id
+JOIN sys.availability_groups ag ON s.ag_id = ag.group_id
+JOIN sys.availability_replicas ar ON s.ag_remote_replica_id = ar.replica_id
+LEFT JOIN sys.availability_databases_cluster adc ON s.ag_db_id = adc.group_database_id
 WHERE ag.name = '%s'
   AND ar.replica_server_name = '%s'
   AND s.completion_time IS NULL
-  AND s.internal_state_desc IN (N'INITIALIZING', N'WAITING_FOR_DATA', N'RUNNING');`,
+  AND s.current_state NOT IN (N'COMPLETED', N'FAILED');`,
 		escapeSQLString(agName), escapeSQLString(secondaryReplicaName))
 }
 
