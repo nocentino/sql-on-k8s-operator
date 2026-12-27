@@ -135,6 +135,20 @@ func TestJoinDatabaseToAGAllowsHyphenatedDB(t *testing.T) {
 	}
 }
 
+func TestActiveAutomaticSeedingSQL(t *testing.T) {
+	sql := ActiveAutomaticSeedingSQL("AG1", "mssql-ag-1")
+	for _, want := range []string{"'SEED|'", "s.ag_remote_replica_id", "N'CHECK_IF_SEEDING_NEEDED'"} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("ActiveAutomaticSeedingSQL missing %q", want)
+		}
+	}
+	for _, invalid := range []string{"internal_state_desc", "s.replica_id", "s.database_id"} {
+		if strings.Contains(sql, invalid) {
+			t.Errorf("ActiveAutomaticSeedingSQL uses %q, which the view does not have", invalid)
+		}
+	}
+}
+
 func TestParseLocalReplicaState(t *testing.T) {
 	header := "\n----------\n"
 	got, err := parseLocalReplicaState(header + "REPLICA|SECONDARY|HEALTHY|CONNECTED|8589934596|1\n")

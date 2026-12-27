@@ -1745,9 +1745,10 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			continue
 		}
 
+		hadAny = true
+
 		// Only skip a re-seat when SQL Server reports an active automatic
-		// seeding operation for this secondary (internal_state_desc IN
-		// INITIALIZING / WAITING_FOR_DATA / RUNNING in sys.dm_hadr_automatic_seeding).
+		// seeding operation for this secondary in sys.dm_hadr_automatic_seeding.
 		// SET (ROLE = SECONDARY) during an active seed cancels the VDI restore
 		// (reason 215). Transient non-ONLINE states on the secondary (RESTORING
 		// on SQL startup, brief RECOVERY_PENDING after a pod recreate) are NOT
@@ -1759,7 +1760,6 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			continue
 		}
 
-		hadAny = true
 		dbStates := r.secondaryDatabaseStates(ctx, ag, exec, saPassword, podName)
 		log.Info("Detected NOT SYNCHRONIZING secondary; re-seating with SET(ROLE=SECONDARY)",
 			"pod", podName, "databases", dbStates)

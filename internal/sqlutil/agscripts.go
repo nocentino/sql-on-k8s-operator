@@ -439,7 +439,8 @@ WHERE ag.name = '%s' AND rs.is_local = 1;`, escapeSQLString(agName))
 // is actively being seeded cancels the VDI restore (SQL Server internal reason
 // code 215). Other non-ONLINE transient states on the secondary (RESTORING
 // during SQL startup, brief RECOVERY_PENDING) are not true seeding and do NOT
-// need to block a re-seat.
+// need to block a re-seat. CHECK_IF_SEEDING_NEEDED is excluded because it waits
+// on the disconnected secondary, so blocking on it stalls recovery for minutes.
 func ActiveAutomaticSeedingSQL(agName, secondaryReplicaName string) string {
 	return fmt.Sprintf(`SET NOCOUNT ON;
 SELECT 'SEED|' + ISNULL(adc.database_name, '?') + '|' + ISNULL(s.current_state, '?')
@@ -450,7 +451,7 @@ LEFT JOIN sys.availability_databases_cluster adc ON s.ag_db_id = adc.group_datab
 WHERE ag.name = '%s'
   AND ar.replica_server_name = '%s'
   AND s.completion_time IS NULL
-  AND s.current_state NOT IN (N'COMPLETED', N'FAILED');`,
+  AND s.current_state NOT IN (N'COMPLETED', N'FAILED', N'CHECK_IF_SEEDING_NEEDED');`,
 		escapeSQLString(agName), escapeSQLString(secondaryReplicaName))
 }
 
