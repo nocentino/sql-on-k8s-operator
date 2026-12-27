@@ -42,27 +42,19 @@ var _ = Describe("AG Replica Scale", Ordered, Label("ag", "scale"), func() {
 	})
 
 	Context("Add Replica", func() {
-		// NOTE: Adding a 4th replica requires patching the AG CR with a new replica entry,
-		// which may require cluster capacity. We simulate this by documenting the steps
-		// and performing assertions on the existing replicas becoming consistent.
-		It("should confirm all replicas are in the SECONDARY role and synchronized", func() {
-			By("verifying existing secondaries are SYNCHRONIZED before scale operation")
-			// BeforeSuite already confirmed CONNECTED state; this is a lightweight check
-			// that the replicas are still connected at the start of scale tests.
-			// For an empty AG synchronization_health_desc stays NOT_HEALTHY (nothing to
-			// synchronize), so connected_state_desc is the correct readiness signal.
-			for _, pod := range []string{"mssql-ag-1", "mssql-ag-2"} {
-				Eventually(func(g Gomega) {
-					out, err := execSQL(pod, `
+		// setupAG bootstraps two replicas and then adds secondary-2, so it only gets here if the operator joined it.
+		It("should have joined the added replica with the settings from the spec", func() {
+			primary := getAGPrimary("mssql-ag")
+			Eventually(func(g Gomega) {
+				out, err := execSQL(primary, `
 SET NOCOUNT ON;
-SELECT connected_state_desc
-FROM sys.dm_hadr_availability_replica_states
-WHERE is_local = 1`)
-					g.Expect(err).NotTo(HaveOccurred(), "Failed to query %s", pod)
-					g.Expect(out).To(ContainSubstring("CONNECTED"),
-						"pod %s HADR transport not connected: %s", pod, out)
-				}, 3*time.Minute, 5*time.Second).Should(Succeed())
-			}
+SELECT rs.role_desc + '|' + rs.connected_state_desc + '|' + ar.availability_mode_desc + '|' + ar.secondary_role_allow_connections_desc
+FROM sys.availability_replicas ar
+JOIN sys.dm_hadr_availability_replica_states rs ON ar.replica_id = rs.replica_id
+WHERE ar.replica_server_name = 'mssql-ag-2'`)
+				g.Expect(err).NotTo(HaveOccurred(), "Failed to query %s", primary)
+				g.Expect(strings.TrimSpace(out)).To(Equal("SECONDARY|CONNECTED|ASYNCHRONOUS_COMMIT|ALL"))
+			}, 3*time.Minute, 5*time.Second).Should(Succeed())
 		})
 
 		It("should have consistent row counts across all replicas", func() {

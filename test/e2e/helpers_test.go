@@ -55,6 +55,15 @@ func execSQL(pod, query string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// applyYAML applies a manifest with kubectl.
+func applyYAML(manifest string) {
+	GinkgoHelper()
+	cmd := exec.Command("kubectl", "apply", "-f", "-")
+	cmd.Stdin = strings.NewReader(manifest)
+	_, err := utils.Run(cmd)
+	Expect(err).NotTo(HaveOccurred(), "Failed to apply manifest")
+}
+
 // waitForAGBootstrap polls until InitializationComplete is true.
 // The controller sets this flag only after all replicas have reached CONNECTED state.
 func waitForAGBootstrap(agName string, timeout time.Duration) {

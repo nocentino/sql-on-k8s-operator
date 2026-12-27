@@ -23,8 +23,9 @@ package e2e
 // agCRYAML is a 3-replica AG CR used in AG lifecycle tests.
 // CLUSTER_TYPE = EXTERNAL lets the operator act as the external cluster manager:
 //   - ALTER AVAILABILITY GROUP ... FAILOVER is available for clean planned failovers.
-//   - The operator detects primary failure via pod health checks and issues
-//     FORCE_FAILOVER_ALLOW_DATA_LOSS on the best synchronous secondary.
+//   - The operator detects primary failure via pod health checks and issues the same
+//     non-forced FAILOVER on a synchronized secondary; it never forces data loss.
+//
 // No Pacemaker installation is required; the operator fulfils the cluster-manager role.
 // The secret mssql-ag-secret must be created before applying.
 const agCRYAML = `
@@ -76,7 +77,7 @@ spec:
       memory: "4Gi"
 `
 
-// ag2ReplicaCRYAML is a minimal 2-replica AG used for scale-down tests.
+// ag2ReplicaCRYAML is agCRYAML without its last replica, used for the scale-up and scale-down tests.
 const ag2ReplicaCRYAML = `
 apiVersion: sql.mssql.microsoft.com/v1alpha1
 kind: SQLServerAvailabilityGroup
@@ -120,6 +121,36 @@ spec:
     limits:
       cpu: "2"
       memory: "4Gi"
+`
+
+// agPendingCRYAML is an AG whose pods stay Pending because no node matches the selector.
+const agPendingCRYAML = `
+apiVersion: sql.mssql.microsoft.com/v1alpha1
+kind: SQLServerAvailabilityGroup
+metadata:
+  name: mssql-ag-pending
+  namespace: default
+spec:
+  agName: AG2
+  image: mcr.microsoft.com/mssql/server:2022-latest
+  edition: Developer
+  acceptEula: "Y"
+  saPasswordSecretRef:
+    name: mssql-ag-secret
+    key: SA_PASSWORD
+  clusterType: EXTERNAL
+  nodeSelector:
+    e2e.example.com/no-such-node: "true"
+  replicas:
+    - name: primary
+      availabilityMode: SynchronousCommit
+      failoverMode: Automatic
+    - name: secondary-1
+      availabilityMode: SynchronousCommit
+      failoverMode: Automatic
+  storage:
+    accessModes: [ReadWriteOnce]
+    dataVolumeSize: 1Gi
 `
 
 // instanceCRYAML is a standalone SQLServerInstance used in standalone tests.

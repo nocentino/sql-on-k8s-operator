@@ -324,7 +324,7 @@ SELECT synchronization_health_desc FROM sys.dm_hadr_availability_replica_states 
 
 			// The operator detects the primary pod as NotReady and waits for
 			// automaticFailover.failoverThresholdSeconds (30s in the fixture) before
-			// issuing FORCE_FAILOVER_ALLOW_DATA_LOSS on the best synchronous secondary.
+			// issuing a non-forced FAILOVER on the best synchronous secondary.
 			// Allow up to 3 minutes for detection + failover + SQL Server role transition.
 			By("waiting for the operator to promote a new primary (automatic unplanned failover)")
 			var newPrimary string
@@ -345,7 +345,7 @@ WHERE ag.name = 'AG1' AND rs.is_local = 1`)
 				g.Expect(newPrimary).NotTo(BeEmpty(), "No new primary promoted yet")
 			}, 5*time.Minute, 10*time.Second).Should(Succeed())
 
-			// After FORCE_FAILOVER_ALLOW_DATA_LOSS the database transitions from a
+			// After the failover the database transitions from a
 			// synchronized secondary state to PRIMARY. The role DMV reports PRIMARY
 			// before the database is fully online for DML, so wait for testdb to
 			// become queryable before counting rows.
