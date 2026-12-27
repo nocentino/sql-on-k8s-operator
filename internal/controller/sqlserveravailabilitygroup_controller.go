@@ -1646,6 +1646,13 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			continue
 		}
 
+		if resumed, resumeErr := exec.ResumeAfterRestart(ctx, ag.Namespace, podName, containerName, saPassword); resumeErr != nil {
+			log.Info("Could not resume databases after a restart", "pod", podName, "err", resumeErr)
+		} else if resumed > 0 {
+			log.Info("Resumed databases that a restart had left suspended", "pod", podName, "databases", resumed)
+			continue
+		}
+
 		// Only skip a re-seat when SQL Server reports an active automatic
 		// seeding operation for this secondary in sys.dm_hadr_automatic_seeding.
 		// SET (ROLE = SECONDARY) during an active seed cancels the VDI restore

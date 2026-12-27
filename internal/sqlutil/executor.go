@@ -296,6 +296,24 @@ func parseLocalReplicaState(stdout string) (LocalReplicaState, error) {
 	return LocalReplicaState{}, nil
 }
 
+// ResumeAfterRestart resumes the pod's AG databases and returns how many were suspended by a restart.
+func (e *Executor) ResumeAfterRestart(ctx context.Context, namespace, podName, containerName, saPassword string) (int, error) {
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, ResumeAfterRestartSQL())
+	if err != nil {
+		return 0, err
+	}
+	return parseResumedCount(res.Stdout)
+}
+
+func parseResumedCount(stdout string) (int, error) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if count, ok := strings.CutPrefix(strings.TrimSpace(line), "RESUMED|"); ok {
+			return strconv.Atoi(count)
+		}
+	}
+	return 0, fmt.Errorf("no resume count in output %q", stdout)
+}
+
 // GetRequiredSyncSecondaries returns the AG's REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT.
 func (e *Executor) GetRequiredSyncSecondaries(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (int32, error) {
 	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, RequiredSyncSecondariesSQL(agName))

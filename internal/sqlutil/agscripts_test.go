@@ -149,6 +149,18 @@ func TestActiveAutomaticSeedingSQL(t *testing.T) {
 	}
 }
 
+func TestParseResumedCount(t *testing.T) {
+	if got, err := parseResumedCount("\n------\nRESUMED|2\n"); err != nil || got != 2 {
+		t.Errorf("parseResumedCount() = %d, %v; want 2", got, err)
+	}
+	if _, err := parseResumedCount("------"); err == nil {
+		t.Error("expected an error when the count is missing")
+	}
+	if !strings.Contains(ResumeAfterRestartSQL(), "'SUSPEND_FROM_RESTART'") {
+		t.Error("databases suspended by an administrator must not be resumed")
+	}
+}
+
 func TestParseLocalReplicaState(t *testing.T) {
 	header := "\n----------\n"
 	got, err := parseLocalReplicaState(header + "REPLICA|SECONDARY|HEALTHY|CONNECTED|8589934596|1|2\n")

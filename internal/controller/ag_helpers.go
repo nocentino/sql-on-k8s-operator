@@ -116,6 +116,14 @@ if ! /opt/mssql-tools18/bin/sqlcmd -S "$REMOTE" -U sa -C -b -l 5 -t 30 -Q "$PROM
 fi
 }
 failover
+if [ "$ROLE" = "2" ]; then
+    # The primary holds every commit for a secondary that disappears without being suspended.
+    /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -l 5 -t 15 -Q "SET NOCOUNT ON;
+        DECLARE @s nvarchar(max) = N'';
+        SELECT @s += N'ALTER DATABASE ' + QUOTENAME(DB_NAME(database_id)) + N' SET HADR SUSPEND;'
+        FROM sys.dm_hadr_database_replica_states WHERE is_local = 1 AND is_suspended = 0;
+        EXEC(@s);" >/dev/null 2>&1
+fi
 /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -l 5 -t 45 -Q "SHUTDOWN" >/dev/null 2>&1
 exit 0
 `

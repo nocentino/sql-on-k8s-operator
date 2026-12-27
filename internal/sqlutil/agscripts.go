@@ -448,6 +448,20 @@ WHERE ag.name = '%s'
 		escapeSQLString(agName), escapeSQLString(secondaryReplicaName))
 }
 
+// ResumeAfterRestartSQL resumes local AG databases and returns "RESUMED|<count>".
+//
+// SQL Server leaves them suspended after a restart. Databases an administrator
+// suspended (SUSPEND_FROM_USER) are left alone until the replica restarts.
+func ResumeAfterRestartSQL() string {
+	return `SET NOCOUNT ON;
+DECLARE @s nvarchar(max) = N'', @n int = 0;
+SELECT @s += N'ALTER DATABASE ' + QUOTENAME(DB_NAME(database_id)) + N' SET HADR RESUME;', @n += 1
+FROM sys.dm_hadr_database_replica_states
+WHERE is_local = 1 AND is_suspended = 1 AND suspend_reason_desc = 'SUSPEND_FROM_RESTART';
+EXEC(@s);
+SELECT 'RESUMED|' + CAST(@n AS varchar(10));`
+}
+
 // SecondaryAGDatabaseStatesSQL returns T-SQL (run on a secondary) that lists
 // the user databases on the local replica with their database state and AG
 // synchronization state. Rows are returned as

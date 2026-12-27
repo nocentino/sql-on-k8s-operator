@@ -165,6 +165,7 @@ while [ $# -gt 0 ]; do case "$1" in -S) server=$2; shift;; -Q) query=$2; shift;;
 case "$query" in
   *"SELECT role"*) echo "$STUB_ROLE"; exit 0;;
   *"TOP 1"*) echo "$STUB_TARGET"; exit 0;;
+  *"HADR SUSPEND"*) action=suspend;;
   "SELECT 1") action=check;;
   *OFFLINE*) action=offline;;
   *FAILOVER*) action=promote;;
@@ -177,7 +178,7 @@ echo "$action@${server%%.*}" >> "$STUB_LOG"
 		name, role, target, fail, agName string
 		want                             []string
 	}{
-		{name: "secondary only shuts down", role: "2", want: []string{"shutdown@localhost"}},
+		{name: "secondary is suspended before it shuts down", role: "2", want: []string{"suspend@localhost", "shutdown@localhost"}},
 		{name: "primary without a target only shuts down", role: "1", want: []string{"shutdown@localhost"}},
 		{name: "primary goes offline before the target is promoted", role: "1", target: "ag-1",
 			want: []string{"check@ag-1", "offline@localhost", "promote@ag-1", "shutdown@localhost"}},
