@@ -413,8 +413,11 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileAGHeadlessService(ctx co
 			ObjectMeta: metav1.ObjectMeta{Name: svcName, Namespace: ag.Namespace, Labels: labels},
 			Spec: corev1.ServiceSpec{
 				ClusterIP: "None",
-				Selector:  labels,
-				Ports:     desiredPorts,
+				// Replicas must resolve each other to synchronize, which happens before a pod is Ready.
+				PublishNotReadyAddresses: true,
+
+				Selector: labels,
+				Ports:    desiredPorts,
 			},
 		}
 		if err2 := controllerutil.SetControllerReference(ag, newSvc, r.Scheme); err2 != nil {
@@ -430,6 +433,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileAGHeadlessService(ctx co
 	patch := client.MergeFrom(svc.DeepCopy())
 	svc.Spec.Selector = labels
 	svc.Spec.Ports = desiredPorts
+	svc.Spec.PublishNotReadyAddresses = true
 	return r.Patch(ctx, svc, patch)
 }
 
@@ -1553,6 +1557,15 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 	}
 }
 
+// podIsStopping also covers a missing pod; recovery against either only disrupts the primary.
+func (r *SQLServerAvailabilityGroupReconciler) podIsStopping(ctx context.Context, namespace, name string) bool {
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, pod); err != nil {
+		return errors.IsNotFound(err)
+	}
+	return !pod.DeletionTimestamp.IsZero()
+}
+
 // isPodReady returns true if the pod has a Ready condition with status True.
 func isPodReady(pod *corev1.Pod) bool {
 	if pod == nil {
@@ -1723,6 +1736,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(ctx co
 		}
 
 		hadAny = true
+		if r.podIsStopping(ctx, ag.Namespace, podName) {
+			continue
+		}
 
 		log.Info("Detected RESOLVING secondary; transitioning to SECONDARY", "pod", podName)
 
@@ -1796,6 +1812,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 		}
 
 		hadAny = true
+		if r.podIsStopping(ctx, ag.Namespace, podName) {
+			continue
+		}
 
 		// Only skip a re-seat when SQL Server reports an active automatic
 		// seeding operation for this secondary in sys.dm_hadr_automatic_seeding.

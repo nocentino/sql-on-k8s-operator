@@ -137,7 +137,7 @@ func TestJoinDatabaseToAGAllowsHyphenatedDB(t *testing.T) {
 
 func TestActiveAutomaticSeedingSQL(t *testing.T) {
 	sql := ActiveAutomaticSeedingSQL("AG1", "mssql-ag-1")
-	for _, want := range []string{"'SEED|'", "s.ag_remote_replica_id", "N'CHECK_IF_SEEDING_NEEDED'"} {
+	for _, want := range []string{"'SEED|'", "s.ag_remote_replica_id", "N'CHECK_IF_SEEDING_NEEDED'", "N'CATCHUP'"} {
 		if !strings.Contains(sql, want) {
 			t.Errorf("ActiveAutomaticSeedingSQL missing %q", want)
 		}

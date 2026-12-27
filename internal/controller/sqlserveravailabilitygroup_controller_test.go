@@ -254,6 +254,7 @@ var _ = Describe("SQLServerAvailabilityGroup Controller", func() {
 		}, timeout, interval).Should(Succeed())
 
 		Expect(svc.Spec.ClusterIP).To(Equal("None"))
+		Expect(svc.Spec.PublishNotReadyAddresses).To(BeTrue(), "replicas must resolve each other before they are Ready")
 		portNames := map[string]bool{}
 		for _, p := range svc.Spec.Ports {
 			portNames[p.Name] = true

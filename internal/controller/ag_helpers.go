@@ -66,28 +66,32 @@ func podNameForReplica(ag *sqlv1alpha1.SQLServerAvailabilityGroup, i int) string
 // preStopScript is executed by the container's lifecycle.preStop hook when a
 // pod is about to be removed. It attempts a clean planned failover from the
 // current primary to a HEALTHY synchronous secondary so draining the pod does
-// not leave the AG headless. If the pod is not the primary, or no eligible
-// secondary exists, the script exits successfully and the pod terminates.
+// not leave the AG headless, then shuts SQL Server down.
+//
+// The shutdown is explicit because the image's launch script (PID 1) ignores
+// SIGTERM: without it SQL Server runs until the grace period ends and is killed,
+// which leaves the primary waiting on a dead connection.
 //
 // Extracted to a constant so the shell is reviewable and unit-testable rather
 // than being lost in a >1 KB one-liner inside buildAGStatefulSet. Uses the
 // SQLCMDPASSWORD environment variable (populated from MSSQL_SA_PASSWORD) so
 // the SA password never appears on sqlcmd's command line.
 const preStopScript = `set -o pipefail
+export SQLCMDPASSWORD="${MSSQL_SA_PASSWORD}"
+failover() {
 # Defence in depth: $AG_NAME is injected into a T-SQL statement below. The CRD
 # already pattern-validates agName at admission, but if admission is bypassed
 # (e.g. --validate=false) this guard prevents brackets/quotes from escaping the
 # bracket-delimited identifier. Must match quoteBracketIdentifier's safe subset.
 if ! printf %s "$AG_NAME" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*$'; then
-    echo "preStop: invalid AG_NAME value; exiting without failover" >&2
-    exit 0
+    echo "preStop: invalid AG_NAME value; skipping failover" >&2
+    return 0
 fi
-export SQLCMDPASSWORD="${MSSQL_SA_PASSWORD}"
-ROLE=$(/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -h -1 -W \
+ROLE=$(/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -h -1 -W -l 5 -t 5 \
     -Q "SET NOCOUNT ON; SELECT role FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1" \
     2>/dev/null | head -1 | tr -d '[:space:]')
-if [ "$ROLE" != "1" ]; then exit 0; fi
-TARGET=$(/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -h -1 -W \
+if [ "$ROLE" != "1" ]; then return 0; fi
+TARGET=$(/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -h -1 -W -l 5 -t 5 \
     -Q "SET NOCOUNT ON;
         SELECT TOP 1 ar.replica_server_name
         FROM sys.dm_hadr_availability_replica_states ars
@@ -100,16 +104,19 @@ TARGET=$(/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -h -1 -W \
           AND ars.connected_state_desc = 'CONNECTED'
         ORDER BY ar.replica_server_name" \
     2>/dev/null | head -1 | tr -d '[:space:]')
-if [ -z "$TARGET" ]; then exit 0; fi
+if [ -z "$TARGET" ]; then return 0; fi
 SVC="${HOSTNAME%-*}-headless"
 PROMOTE="EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes'; ALTER AVAILABILITY GROUP [$AG_NAME] FAILOVER;"
 REMOTE="${TARGET}.${SVC},1433"
-/opt/mssql-tools18/bin/sqlcmd -S "$REMOTE" -U sa -C -b -l 5 -t 5 -Q "SELECT 1" >/dev/null 2>&1 || exit 0
+/opt/mssql-tools18/bin/sqlcmd -S "$REMOTE" -U sa -C -b -l 5 -t 5 -Q "SELECT 1" >/dev/null 2>&1 || return 0
 # Promoting while this replica is still PRIMARY can leave two primaries.
 /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -l 5 -t 15 -Q "ALTER AVAILABILITY GROUP [$AG_NAME] OFFLINE;" >/dev/null 2>&1
 if ! /opt/mssql-tools18/bin/sqlcmd -S "$REMOTE" -U sa -C -b -l 5 -t 30 -Q "$PROMOTE" >/dev/null 2>&1; then
     /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -l 5 -t 15 -Q "$PROMOTE" >/dev/null 2>&1
 fi
+}
+failover
+/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -l 5 -t 45 -Q "SHUTDOWN" >/dev/null 2>&1
 exit 0
 `
 

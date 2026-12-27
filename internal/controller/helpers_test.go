@@ -159,6 +159,63 @@ func TestInstanceProbeScript(t *testing.T) {
 	}
 }
 
+func TestPreStopScript(t *testing.T) {
+	const stub = `#!/bin/bash
+while [ $# -gt 0 ]; do case "$1" in -S) server=$2; shift;; -Q) query=$2; shift;; esac; shift; done
+case "$query" in
+  *"SELECT role"*) echo "$STUB_ROLE"; exit 0;;
+  *"TOP 1"*) echo "$STUB_TARGET"; exit 0;;
+  "SELECT 1") action=check;;
+  *OFFLINE*) action=offline;;
+  *FAILOVER*) action=promote;;
+  SHUTDOWN) action=shutdown;;
+esac
+echo "$action@${server%%.*}" >> "$STUB_LOG"
+[ "$action@${server%%.*}" != "$STUB_FAIL" ]
+`
+	tests := []struct {
+		name, role, target, fail, agName string
+		want                             []string
+	}{
+		{name: "secondary only shuts down", role: "2", want: []string{"shutdown@localhost"}},
+		{name: "primary without a target only shuts down", role: "1", want: []string{"shutdown@localhost"}},
+		{name: "primary goes offline before the target is promoted", role: "1", target: "ag-1",
+			want: []string{"check@ag-1", "offline@localhost", "promote@ag-1", "shutdown@localhost"}},
+		{name: "unreachable target leaves the primary online", role: "1", target: "ag-1", fail: "check@ag-1",
+			want: []string{"check@ag-1", "shutdown@localhost"}},
+		{name: "rejected failover returns the primary to service", role: "1", target: "ag-1", fail: "promote@ag-1",
+			want: []string{"check@ag-1", "offline@localhost", "promote@ag-1", "promote@localhost", "shutdown@localhost"}},
+		{name: "invalid AG name never reaches T-SQL", role: "1", target: "ag-1", agName: "AG1] OFFLINE; --",
+			want: []string{"shutdown@localhost"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			sqlcmd, logFile := filepath.Join(dir, "sqlcmd"), filepath.Join(dir, "log")
+			if err := os.WriteFile(sqlcmd, []byte(stub), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			agName := tc.agName
+			if agName == "" {
+				agName = "AG1"
+			}
+			cmd := exec.Command("/bin/bash", "-c", strings.ReplaceAll(preStopScript, "/opt/mssql-tools18/bin/sqlcmd", sqlcmd))
+			cmd.Env = append(os.Environ(), "MSSQL_SA_PASSWORD=x", "HOSTNAME=ag-0", "AG_NAME="+agName,
+				"STUB_ROLE="+tc.role, "STUB_TARGET="+tc.target, "STUB_FAIL="+tc.fail, "STUB_LOG="+logFile)
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("preStop must always succeed: %v", err)
+			}
+			out, err := os.ReadFile(logFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Fields(string(out)); !slices.Equal(got, tc.want) {
+				t.Errorf("actions = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestIsDataPVCFor(t *testing.T) {
 	tests := []struct {
 		pvc, cr string
