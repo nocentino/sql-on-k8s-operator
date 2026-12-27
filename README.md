@@ -560,7 +560,7 @@ kill %1
 
 <a id="restart-an-interrupted-seed"></a>
 
-Check the replica's error log first: running out of memory (Msg 701) is a common cause, and the next seed fails the same way until `memory.memorylimitmb` and the memory limit are raised.
+Check the replica's error log first: running out of memory (Msg 701) is a common cause, and the next seed fails the same way until you raise the container memory limit. Seeding needs memory on top of `memory.memorylimitmb`, so leave a wide margin between the two: in tests 1 GiB was not enough and 4 GiB was.
 
 ```sql
 -- On the replica named in the condition: the copy is incomplete and still RESTORING
