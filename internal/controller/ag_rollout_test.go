@@ -20,6 +20,8 @@ package controller
 import (
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+
 	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
 	"github.com/anocentino/sql-on-k8s-operator/internal/sqlutil"
 )
@@ -112,6 +114,31 @@ func TestNextRolloutStep(t *testing.T) {
 				t.Errorf("nextRolloutStep() = %+v, want action %d on %q", got, tc.want, tc.wantPod)
 			}
 		})
+	}
+}
+
+func TestAGStatefulSetEnv(t *testing.T) {
+	env := func(spec sqlv1alpha1.SQLServerAvailabilityGroupSpec) map[string][]string {
+		ag := &sqlv1alpha1.SQLServerAvailabilityGroup{Spec: spec}
+		values := map[string][]string{}
+		r := &SQLServerAvailabilityGroupReconciler{}
+		for _, e := range r.buildAGStatefulSet(ag).Spec.Template.Spec.Containers[0].Env {
+			values[e.Name] = append(values[e.Name], e.Value)
+		}
+		return values
+	}
+
+	if got := env(sqlv1alpha1.SQLServerAvailabilityGroupSpec{AGName: "AG1"}); got["TZ"] != nil {
+		t.Errorf("TZ = %v without spec.timezone, want it unset", got["TZ"])
+	}
+	got := env(sqlv1alpha1.SQLServerAvailabilityGroupSpec{
+		AGName: "AG1", Timezone: "Europe/Berlin",
+		AdditionalEnvVars: []corev1.EnvVar{{Name: "MSSQL_LCID", Value: "1031"}, {Name: "AG_NAME", Value: "other"}},
+	})
+	for name, want := range map[string]string{"TZ": "Europe/Berlin", "MSSQL_LCID": "1031", "AG_NAME": "AG1"} {
+		if len(got[name]) != 1 || got[name][0] != want {
+			t.Errorf("%s = %v, want exactly [%s]", name, got[name], want)
+		}
 	}
 }
 

@@ -429,6 +429,8 @@ Webhook certificates are provisioned by cert-manager (see `config/certmanager/`)
 | `resources` | ResourceRequirements | — | CPU and memory requests/limits per replica |
 | `nodeSelector` | map[string]string | — | Node label constraints for all replica pods |
 | `tolerations` | []Toleration | — | Pod tolerations for all replica pods |
+| `timezone` | string | — | `TZ` environment variable for every replica (for example `Europe/Berlin`); UTC when unset. Changing it restarts the replicas one at a time |
+| `additionalEnvVars` | []EnvVar | — | Extra environment variables for every replica. Variables the operator manages (such as `MSSQL_SA_PASSWORD` and `AG_NAME`) are rejected. Changing them restarts the replicas one at a time |
 
 **AGReplicaSpec fields:**
 

@@ -1420,6 +1420,16 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 		},
 	}
 
+	if ag.Spec.Timezone != "" {
+		envVars = append(envVars, corev1.EnvVar{Name: "TZ", Value: ag.Spec.Timezone})
+	}
+	for _, e := range ag.Spec.AdditionalEnvVars {
+		// The webhook rejects these too, but it can be disabled.
+		if !slices.Contains(sqlv1alpha1.AGManagedEnvVars, e.Name) {
+			envVars = append(envVars, e)
+		}
+	}
+
 	// PodAntiAffinity: prefer spreading replicas across different nodes
 	antiAffinity := &corev1.Affinity{
 		PodAntiAffinity: &corev1.PodAntiAffinity{

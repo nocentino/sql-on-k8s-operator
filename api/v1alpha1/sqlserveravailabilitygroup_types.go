@@ -244,6 +244,23 @@ type SQLServerAvailabilityGroupSpec struct {
 	// Tolerations for all replica pods.
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
+	// Timezone sets the TZ environment variable on every replica (e.g. Europe/Berlin).
+	// SQL Server uses it for GETDATE() and other local-time functions; the default is UTC.
+	// Changing it restarts the replicas one at a time.
+	// +optional
+	Timezone string `json:"timezone,omitempty"`
+
+	// AdditionalEnvVars are extra environment variables for every replica.
+	// Variables managed by the operator (such as MSSQL_SA_PASSWORD and AG_NAME) are rejected.
+	// Changing them restarts the replicas one at a time.
+	// +optional
+	AdditionalEnvVars []corev1.EnvVar `json:"additionalEnvVars,omitempty"`
+}
+
+// AGManagedEnvVars are set by the operator and cannot be overridden through AdditionalEnvVars.
+var AGManagedEnvVars = []string{
+	"ACCEPT_EULA", "MSSQL_PID", "MSSQL_AGENT_ENABLED", "AG_NAME", "SA_PASSWORD", "MSSQL_SA_PASSWORD", "MSSQL_TCP_PORT",
 }
 
 // AGReplicaStatus captures the observed state of a single replica.

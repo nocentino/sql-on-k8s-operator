@@ -97,6 +97,15 @@ var _ = Describe("SQLServerAvailabilityGroup Webhook", func() {
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 		})
+		It("accepts custom environment variables but not operator-managed ones", func() {
+			obj.Spec.Timezone = "Europe/Berlin"
+			obj.Spec.AdditionalEnvVars = []corev1.EnvVar{{Name: "MSSQL_LCID", Value: "1031"}}
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+			obj.Spec.AdditionalEnvVars[0].Name = "MSSQL_SA_PASSWORD"
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).To(MatchError(ContainSubstring("managed by the operator")))
+		})
 		It("does not count asynchronous replicas toward requiredSynchronizedSecondariesToCommit", func() {
 			obj.Spec.Replicas[2].AvailabilityMode = sqlv1alpha1.AsynchronousCommit
 			n := int32(2) // only 2 sync replicas -> max 1

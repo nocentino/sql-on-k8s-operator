@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -177,6 +178,13 @@ func validateAGSpec(obj *sqlv1alpha1.SQLServerAvailabilityGroup) field.ErrorList
 		errs = append(errs, field.Invalid(
 			field.NewPath("spec", "listener", "port"), obj.Spec.Listener.Port,
 			"port must be in range 1-65535"))
+	}
+	for i, e := range obj.Spec.AdditionalEnvVars {
+		if slices.Contains(sqlv1alpha1.AGManagedEnvVars, e.Name) {
+			errs = append(errs, field.Forbidden(
+				field.NewPath("spec", "additionalEnvVars").Index(i).Child("name"),
+				e.Name+" is managed by the operator"))
+		}
 	}
 	if obj.Spec.SAPasswordSecretRef.Name == "" {
 		errs = append(errs, field.Required(field.NewPath("spec", "saPasswordSecretRef", "name"),
