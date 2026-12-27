@@ -134,6 +134,19 @@ var _ = Describe("SQLServerAvailabilityGroup Webhook", func() {
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 		})
+		It("accepts new replicas only at the end", func() {
+			obj.Spec.Replicas = append(obj.Spec.Replicas, sqlv1alpha1.AGReplicaSpec{Name: "r3"})
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+			obj.Spec.Replicas[0], obj.Spec.Replicas[3] = obj.Spec.Replicas[3], obj.Spec.Replicas[0]
+			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(MatchError(ContainSubstring("must keep its position")))
+		})
+		It("rejects endpointPort change", func() {
+			obj.Spec.EndpointPort = 5023
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+		})
 		It("rejects dataVolumeSize decrease", func() {
 			obj.Spec.Storage.DataVolumeSize = resource.MustParse("5Gi")
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)

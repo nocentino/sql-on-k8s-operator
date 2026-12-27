@@ -22,7 +22,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -313,18 +312,21 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileTopology(
 	}
 	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
 	fenceStalePrimaries(ctx, ag, exec, saPassword, observations)
-	return r.reconcileRollout(ctx, ag, exec, saPassword, observations)
+	acted, pending, err = r.reconcileRollout(ctx, ag, exec, saPassword, observations)
+	if err != nil || acted {
+		return acted, pending, err
+	}
+	// Also while a rollout is pending: it may be waiting for a replica that has yet to join.
+	if err := r.reconcileReplicas(ctx, ag, exec, saPassword, observations); err != nil {
+		logf.FromContext(ctx).Error(err, "Could not apply spec.replicas; will retry")
+	}
+	return false, pending, nil
 }
 
 // reconcileAGConfigMap ensures an mssql.conf ConfigMap with hadr.hadrenabled=1 exists.
 func (r *SQLServerAvailabilityGroupReconciler) reconcileAGConfigMap(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
 	cmName := ag.Name + "-mssql-conf"
-	conf := make(map[string]string)
-	maps.Copy(conf, ag.Spec.MSSQLConf)
-	// Always enable HADR
-	conf["hadr.hadrenabled"] = "1"
-
-	desired := buildMSSQLConf(conf)
+	desired := agMSSQLConf(ag)
 	cm := &corev1.ConfigMap{}
 	err := r.Get(ctx, types.NamespacedName{Name: cmName, Namespace: ag.Namespace}, cm)
 	if errors.IsNotFound(err) {
@@ -379,6 +381,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileAGStatefulSet(ctx contex
 	sts.Spec.Template.Spec.Tolerations = desired.Spec.Template.Spec.Tolerations
 	sts.Spec.Template.Spec.TerminationGracePeriodSeconds = desired.Spec.Template.Spec.TerminationGracePeriodSeconds
 	sts.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
+	syncConfigHash(&sts.Spec.Template, desired.Spec.Template)
 	return r.Update(ctx, sts)
 }
 
@@ -736,16 +739,8 @@ func (r *SQLServerAvailabilityGroupReconciler) bootstrapAG(ctx context.Context, 
 	}
 
 	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
-	endpointPort := ag.Spec.EndpointPort
-	if endpointPort == 0 {
-		endpointPort = 5022
-	}
+	endpointPort := agEndpointPort(ag)
 	replicas := ag.Spec.Replicas
-	headlessDomain := fmt.Sprintf("%s-headless.%s.svc.cluster.local", ag.Name, ag.Namespace)
-	masterKeyPw, err := r.getOrCreateMasterKeyPassword(ctx, ag)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("could not obtain master key password: %w", err)
-	}
 
 	// Step 1: Wait for all pods to be ready
 	for i := range replicas {
@@ -756,76 +751,9 @@ func (r *SQLServerAvailabilityGroupReconciler) bootstrapAG(ctx context.Context, 
 		}
 	}
 
-	// Step 2: Create master key, certificate, and HADR endpoint on every replica.
-	// Backup the DER-encoded cert to a well-known path on that pod's own PVC.
-	for i := range replicas {
-		podName := podNameForReplica(ag, i)
-		certName := certNameForPod(podName)
-		backupPath := fmt.Sprintf("/var/opt/mssql/data/%s.cer", certName)
-		for _, q := range []string{
-			sqlutil.CreateMasterKeySQL(masterKeyPw),
-			sqlutil.CreateCertificateSQL(certName, podName+" AG Certificate", backupPath),
-			sqlutil.CreateEndpointSQL(agEndpointName, certName, endpointPort),
-		} {
-			if _, err := exec.ExecSQL(ctx, ag.Namespace, podName, containerName, saPassword, q); err != nil {
-				return ctrl.Result{}, fmt.Errorf("cert/endpoint setup failed on %s: %w", podName, err)
-			}
-		}
-		log.Info("Created cert and endpoint", "pod", podName)
-	}
-
-	// Step 3: For each (source, target) pair, transfer the source cert file into the
-	// target pod using SPDY streaming (ReadFileFromPod → WriteFileToPod).
-	// This avoids any shared-storage requirement between pods.
-	for j := range replicas {
-		sourcePod := podNameForReplica(ag, j)
-		sourceCertName := certNameForPod(sourcePod)
-		sourceCertPath := fmt.Sprintf("/var/opt/mssql/data/%s.cer", sourceCertName)
-
-		certBytes, err := exec.ReadFileFromPod(ctx, ag.Namespace, sourcePod, containerName, sourceCertPath)
-		if err != nil {
-			log.Error(err, "Could not read cert from pod", "pod", sourcePod)
-			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-		}
-
-		for i := range replicas {
-			if i == j {
-				continue
-			}
-			targetPod := podNameForReplica(ag, i)
-			destPath := fmt.Sprintf("/var/opt/mssql/data/%s.cer", sourceCertName)
-			if err := exec.WriteFileToPod(ctx, ag.Namespace, targetPod, containerName, destPath, certBytes); err != nil {
-				log.Error(err, "Could not write cert to pod", "source", sourcePod, "target", targetPod)
-				return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-			}
-		}
-	}
-
-	// Step 4: On each target pod, import all peer public certs, create cert-based
-	// server logins, and grant CONNECT on the HADR endpoint.
-	// SQL Server HADR auth flow: connecting peer presents its cert → local instance
-	// validates it against the stored public cert → grants access via cert login.
-	for i := range replicas {
-		targetPod := podNameForReplica(ag, i)
-		for j := range replicas {
-			if i == j {
-				continue
-			}
-			sourcePod := podNameForReplica(ag, j)
-			sourceCertName := certNameForPod(sourcePod)
-			destPath := fmt.Sprintf("/var/opt/mssql/data/%s.cer", sourceCertName)
-			loginName := fmt.Sprintf("%s_login", strings.ReplaceAll(sourcePod, "-", "_"))
-			for _, q := range []string{
-				sqlutil.RestoreCertificateSQL(sourceCertName, destPath),
-				sqlutil.CreateLoginFromCertSQL(loginName, sourceCertName),
-				sqlutil.GrantEndpointConnectSQL(agEndpointName, loginName),
-			} {
-				if _, err := exec.ExecSQL(ctx, ag.Namespace, targetPod, containerName, saPassword, q); err != nil {
-					log.Error(err, "Could not set up peer cert auth", "target", targetPod, "source", sourcePod)
-					return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-				}
-			}
-		}
+	// Steps 2-4: Endpoints, certificates and the trust between replicas.
+	if err := r.ensureEndpointTrust(ctx, ag, exec, saPassword); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Step 5: Verify all replica HADR endpoints are TCP-reachable before creating the AG.
@@ -837,11 +765,14 @@ func (r *SQLServerAvailabilityGroupReconciler) bootstrapAG(ctx context.Context, 
 	// permanently DISCONNECTED. By verifying TCP connectivity from the controller pod
 	// (which uses the same CoreDNS) before issuing CREATE AG, we guarantee that DNS is
 	// already available when SQL Server makes its first connection attempt.
-	hadrPort := fmt.Sprintf("%d", endpointPort)
+	replicaInputs := make([]sqlutil.AGReplicaInput, len(replicas))
 	for i := range replicas {
-		podName := podNameForReplica(ag, i)
-		fqdn := fmt.Sprintf("%s.%s", podName, headlessDomain)
-		addr := net.JoinHostPort(fqdn, hadrPort)
+		replicaInputs[i] = agReplicaInput(ag, i)
+	}
+	hadrPort := fmt.Sprintf("%d", endpointPort)
+	for _, replica := range replicaInputs {
+		podName := replica.PodName
+		addr := net.JoinHostPort(replica.EndpointFQDN, hadrPort)
 		conn, dialErr := net.DialTimeout("tcp", addr, 3*time.Second)
 		if dialErr != nil {
 			log.Info("HADR endpoint not yet reachable, requeuing", "pod", podName, "addr", addr, "err", dialErr)
@@ -851,17 +782,6 @@ func (r *SQLServerAvailabilityGroupReconciler) bootstrapAG(ctx context.Context, 
 		log.Info("HADR endpoint reachable", "pod", podName, "addr", addr)
 	}
 
-	replicaInputs := make([]sqlutil.AGReplicaInput, len(replicas))
-	for i, rep := range replicas {
-		podName := podNameForReplica(ag, i)
-		replicaInputs[i] = sqlutil.AGReplicaInput{
-			PodName:           podName,
-			EndpointFQDN:      fmt.Sprintf("%s.%s", podName, headlessDomain),
-			AvailabilityMode:  string(rep.AvailabilityMode),
-			FailoverMode:      string(rep.FailoverMode),
-			ReadableSecondary: rep.ReadableSecondary,
-		}
-	}
 	plan := planBootstrap(ag, observeReplicas(ctx, ag, exec, saPassword))
 	primaryPod, err := r.applyBootstrapPlan(ctx, ag, exec, saPassword, plan, replicaInputs, endpointPort)
 	if err != nil {
@@ -1297,7 +1217,7 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 			},
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: map[string]string{configHashAnnotation: configHash(agMSSQLConf(ag))}},
 				Spec: corev1.PodSpec{
 					// fsGroup 10001 is the mssql group; required so the SQL Server
 					// process can read/write data files on the mounted PVC volume.

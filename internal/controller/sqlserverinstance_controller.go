@@ -181,6 +181,7 @@ func (r *SQLServerInstanceReconciler) reconcileStatefulSet(ctx context.Context, 
 	sts.Spec.Template.Spec.Containers[0].ReadinessProbe = desired.Spec.Template.Spec.Containers[0].ReadinessProbe
 	sts.Spec.Template.Spec.NodeSelector = desired.Spec.Template.Spec.NodeSelector
 	sts.Spec.Template.Spec.Tolerations = desired.Spec.Template.Spec.Tolerations
+	syncConfigHash(&sts.Spec.Template, desired.Spec.Template)
 	return r.Update(ctx, sts)
 }
 
@@ -390,7 +391,8 @@ func (r *SQLServerInstanceReconciler) buildStatefulSet(instance *sqlv1alpha1.SQL
 			},
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: map[string]string{
+					configHashAnnotation: configHash(buildMSSQLConf(instance.Spec.MSSQLConf))}},
 				Spec: corev1.PodSpec{
 					// fsGroup 10001 is the mssql group; required so the SQL Server
 					// process can read/write data files on the mounted PVC volume.

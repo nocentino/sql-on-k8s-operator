@@ -161,6 +161,16 @@ func TestParseRevertProgress(t *testing.T) {
 	}
 }
 
+func TestParseReplicaConfig(t *testing.T) {
+	got, err := parseReplicaConfig("\n------\nCONFIG|ag-0|SYNCHRONOUS_COMMIT|ALL\nCONFIG|ag-1|ASYNCHRONOUS_COMMIT|NO\n")
+	if err != nil || len(got) != 2 || got["ag-1"] != (ReplicaConfig{"ASYNCHRONOUS_COMMIT", "NO"}) {
+		t.Errorf("parseReplicaConfig() = %+v, %v", got, err)
+	}
+	if _, err := parseReplicaConfig("\n------\n"); err == nil {
+		t.Error("an empty result must be an error, not a request to add every replica")
+	}
+}
+
 func TestParseResumedCount(t *testing.T) {
 	if got, err := parseResumedCount("\n------\nRESUMED|2\n"); err != nil || got != 2 {
 		t.Errorf("parseResumedCount() = %d, %v; want 2", got, err)

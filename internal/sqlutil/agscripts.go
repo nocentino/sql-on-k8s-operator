@@ -314,6 +314,45 @@ type AGReplicaInput struct {
 	ReadableSecondary bool // when true, sets SECONDARY_ROLE(ALLOW_CONNECTIONS = ALL)
 }
 
+// ReplicaConfig holds the replica settings that can change on a running AG, as SQL Server reports them.
+type ReplicaConfig struct {
+	AvailabilityMode string
+	AllowConnections string
+}
+
+// Config returns the settings SQL Server should report for this replica.
+func (r AGReplicaInput) Config() ReplicaConfig {
+	config := ReplicaConfig{AvailabilityMode: "SYNCHRONOUS_COMMIT", AllowConnections: "NO"}
+	if r.AvailabilityMode == "AsynchronousCommit" {
+		config.AvailabilityMode = "ASYNCHRONOUS_COMMIT"
+	}
+	if r.ReadableSecondary {
+		config.AllowConnections = "ALL"
+	}
+	return config
+}
+
+// ReplicaConfigSQL returns one "CONFIG|replica|availability mode|allowed connections" row per replica.
+func ReplicaConfigSQL(agName string) string {
+	return fmt.Sprintf(`SET NOCOUNT ON;
+SELECT 'CONFIG|' + ar.replica_server_name + '|' + ar.availability_mode_desc + '|' + ar.secondary_role_allow_connections_desc
+FROM sys.availability_replicas ar
+JOIN sys.availability_groups ag ON ar.group_id = ag.group_id
+WHERE ag.name = '%s';`, escapeSQLString(agName))
+}
+
+// SetReplicaAvailabilityModeSQL changes a replica's commit mode (run on the primary).
+func SetReplicaAvailabilityModeSQL(agName, replicaName, mode string) string {
+	return fmt.Sprintf("ALTER AVAILABILITY GROUP %s MODIFY REPLICA ON N'%s' WITH (AVAILABILITY_MODE = %s);",
+		sanitizeIdentifier(agName), escapeSQLString(replicaName), mode)
+}
+
+// SetReplicaAllowConnectionsSQL changes whether a secondary accepts reads (run on the primary).
+func SetReplicaAllowConnectionsSQL(agName, replicaName, allow string) string {
+	return fmt.Sprintf("ALTER AVAILABILITY GROUP %s MODIFY REPLICA ON N'%s' WITH (SECONDARY_ROLE (ALLOW_CONNECTIONS = %s));",
+		sanitizeIdentifier(agName), escapeSQLString(replicaName), allow)
+}
+
 // SecondaryCountSQL returns a query that counts the number of replicas that are
 // both in SECONDARY role AND actively CONNECTED, as seen from the primary.
 //

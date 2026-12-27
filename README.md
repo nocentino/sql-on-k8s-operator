@@ -203,7 +203,7 @@ If no eligible secondary exists, the failover is skipped. The hook always exits 
 
 ### Pod template changes
 
-Changing the image, `resources`, `nodeSelector`, `tolerations`, `timezone` or `additionalEnvVars` replaces the AG's pods. The operator does this itself (the StatefulSet uses `OnDelete`), because Kubernetes cannot tell whether a replica is synchronized:
+Changing the image, `resources`, `nodeSelector`, `tolerations`, `mssqlConf`, `timezone` or `additionalEnvVars` replaces the AG's pods. The operator does this itself (the StatefulSet uses `OnDelete`), because Kubernetes cannot tell whether a replica is synchronized:
 
 1. Restart the secondaries one at a time, waiting for each to synchronize.
 2. Move the primary role to an updated synchronous secondary.
@@ -378,6 +378,7 @@ When deployed via `make deploy` (or any kustomize overlay that includes `config/
 | `spec.agName` | Renaming a live AG requires `ALTER AVAILABILITY GROUP MODIFY NAME`, which is not supported by the reconciler |
 | `spec.clusterType` | Switching `NONE`\u2194`EXTERNAL` on a running AG silently breaks failover and listener behaviour |
 | `spec.edition` | A SQL Server edition change requires a full reinstall of the binary |
+| `spec.endpointPort` | Every replica's endpoint and endpoint URL would have to change together, which is not supported by the reconciler |
 | `spec.storage.storageClassName` / `accessModes` | PVC recreation is not supported in v1alpha1 |
 | `spec.storage.dataVolumeSize` | Decreases are always rejected (Kubernetes cannot shrink a PVC); increases are accepted when the bound StorageClass supports expansion — see [Volume Expansion](#volume-expansion) |
 
@@ -385,6 +386,7 @@ When deployed via `make deploy` (or any kustomize overlay that includes `config/
 
 - `spec.agName` must match `^[A-Za-z_][A-Za-z0-9_]*$` (valid SQL identifier).
 - At least one replica is required; **removing** an existing replica is rejected (drop from AG, endpoint grant removal, and PVC cleanup are not automated).
+- New replicas must be added at the end of `spec.replicas`; the operator then adds them to the AG and seeds their databases. Changing the order is rejected, because settings belong to pods by position.
 - `automaticFailover.failoverThresholdSeconds` \u2265 10 when set (prevents spurious failovers from transient probe flaps).
 - `listener.port` must be in 1\u201365535 when specified.
 - `saPasswordSecretRef.name` and `.key` are both required.

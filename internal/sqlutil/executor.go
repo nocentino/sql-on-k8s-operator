@@ -315,6 +315,29 @@ func parseRevertProgress(stdout string) (remainingKB int64, reverting bool, err 
 	return 0, false, fmt.Errorf("no revert progress in output %q", stdout)
 }
 
+// GetReplicaConfig returns the settings of every replica in the AG, keyed by replica name.
+func (e *Executor) GetReplicaConfig(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (map[string]ReplicaConfig, error) {
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, ReplicaConfigSQL(agName))
+	if err != nil {
+		return nil, err
+	}
+	return parseReplicaConfig(res.Stdout)
+}
+
+func parseReplicaConfig(stdout string) (map[string]ReplicaConfig, error) {
+	configs := map[string]ReplicaConfig{}
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if fields := strings.Split(strings.TrimSpace(line), "|"); len(fields) == 4 && fields[0] == "CONFIG" {
+			configs[fields[1]] = ReplicaConfig{AvailabilityMode: fields[2], AllowConnections: fields[3]}
+		}
+	}
+	// An empty result would look as if every replica had to be added.
+	if len(configs) == 0 {
+		return nil, fmt.Errorf("no replicas in output %q", stdout)
+	}
+	return configs, nil
+}
+
 // ResumeAfterRestart resumes the pod's AG databases and returns how many were suspended by a restart.
 func (e *Executor) ResumeAfterRestart(ctx context.Context, namespace, podName, containerName, saPassword string) (int, error) {
 	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, ResumeAfterRestartSQL())
