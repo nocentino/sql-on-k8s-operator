@@ -118,16 +118,16 @@ type bilateralRestartState struct {
 	lastAttempt time.Time
 }
 
-// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=core,resources=pods/exec,verbs=create
-// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch
+// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=core,resources=persistentvolumes,verbs=get;list;watch;patch
 
 // Reconcile drives the desired state of a SQLServerAvailabilityGroup.
@@ -1597,6 +1597,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(ctx co
 // When re-seats succeed but the replica remains NOT SYNCHRONIZING, the operator escalates:
 // - At 15s: restart the secondary's HADR endpoint (clears collateral damage).
 // - At 30s: escalate to bilateral restart (secondary + primary endpoints).
+// A replica that is CONNECTED is given much longer, see reseatCooldown.
 // This handles both direct connectivity failures and bystander damage from primary
 // endpoint restarts triggered by recovery of other replicas.
 func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) (hadAny bool, err error) {
@@ -1621,7 +1622,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 		return false, nil
 	}
 
-	notSyncPods := r.queryNotSynchronizingPods(ctx, ag, exec, saPassword)
+	notSyncPods, connected := r.queryNotSynchronizingPods(ctx, ag, exec, saPassword)
 	if r.clearRecoveredReplicas(ag, notSyncPods) {
 		r.clearReplicaRecoveryFailed(ctx, ag)
 	}
@@ -1666,6 +1667,10 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			continue
 		}
 
+		if connected[podName] && !r.reseatDue(ag, podName, time.Now()) {
+			continue
+		}
+
 		dbStates := r.secondaryDatabaseStates(ctx, ag, exec, saPassword, podName)
 		log.Info("Detected NOT SYNCHRONIZING secondary; re-seating with SET(ROLE=SECONDARY)",
 			"pod", podName, "databases", dbStates)
@@ -1679,6 +1684,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			}
 		} else {
 			r.clear41104Tracking(ag, podName)
+			r.reseatFirstFailureTime.Store(lastReseatKey(ag, podName), time.Now())
 			log.Info("Re-seated NOT SYNCHRONIZING replica", "pod", podName)
 
 			// Track how long this pod has been persistently NOT SYNCHRONIZING
@@ -1691,7 +1697,11 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			firstRaw, _ := r.reseatFirstFailureTime.LoadOrStore(stuckKey, now)
 			firstTime := firstRaw.(time.Time)
 			stuckDur := now.Sub(firstTime)
-			if stuckDur >= 30*time.Second {
+			restartAfter, bilateralAfter := 15*time.Second, 30*time.Second
+			if connected[podName] {
+				restartAfter, bilateralAfter = 2*reseatCooldown, 3*reseatCooldown
+			}
+			if stuckDur >= bilateralAfter {
 				// Secondary-only restart already tried; bilateral restart is
 				// guarded by a bounded retry counter with exponential backoff so
 				// a single persistently-stuck secondary cannot hold the fleet in
@@ -1716,16 +1726,16 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 					}
 				}
 				r.recordBilateralRestart(ag, podName)
-				// Reset timer — next cycle: secondary at 15s, bilateral at 30s
+				// Reset timer — next cycle starts again with the secondary-only restart
 				r.reseatFirstFailureTime.Store(stuckKey, now)
-			} else if stuckDur >= 15*time.Second {
+			} else if stuckDur >= restartAfter {
 				log.Info("Secondary persistently NOT SYNCHRONIZING despite successful re-seats; restarting HADR endpoint",
 					"pod", podName, "stuckFor", stuckDur.Round(time.Second))
 				if _, epErr := exec.ExecSQL(ctx, ag.Namespace, podName, containerName, saPassword,
 					sqlutil.RestartHADREndpointSQL()); epErr != nil {
 					log.Error(epErr, "Could not restart HADR endpoint on stuck secondary", "pod", podName)
 				}
-				// Don't reset timer — allow escalation to bilateral at 30s
+				// Don't reset timer — allow escalation to bilateral
 			}
 		}
 	}
@@ -1848,6 +1858,7 @@ func (r *SQLServerAvailabilityGroupReconciler) clearRecoveredReplicas(
 		r.clear41104Tracking(ag, s.Name)
 		r.reseatFirstFailureTime.Delete(ag.Namespace + "/" + ag.Name + "/" + s.Name + "/notSyncStuck")
 		r.reseatFirstFailureTime.Delete(bilateralAttemptsKey(ag, s.Name))
+		r.reseatFirstFailureTime.Delete(lastReseatKey(ag, s.Name))
 	}
 	return allHealthy
 }
@@ -1868,6 +1879,21 @@ func (r *SQLServerAvailabilityGroupReconciler) clearReplicaRecoveryFailed(
 	if err := r.Status().Patch(ctx, ag, patch); err != nil {
 		logf.FromContext(ctx).Info("Could not clear ReplicaRecoveryFailed condition", "err", err)
 	}
+}
+
+// reseatCooldown exceeds the 60-75s SQL Server needs to resynchronize; each re-seat starts that over.
+const reseatCooldown = 90 * time.Second
+
+func lastReseatKey(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) string {
+	return ag.Namespace + "/" + ag.Name + "/" + podName + "/lastReseat"
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) reseatDue(
+	ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string, now time.Time,
+) bool {
+	raw, _ := r.reseatFirstFailureTime.Load(lastReseatKey(ag, podName))
+	last, reseated := raw.(time.Time)
+	return !reseated || now.Sub(last) >= reseatCooldown
 }
 
 // bilateralAttemptsKey is the sync.Map key used for tracking bilateral HADR
@@ -2032,29 +2058,30 @@ func (r *SQLServerAvailabilityGroupReconciler) secondaryDatabaseStates(
 }
 
 // queryNotSynchronizingPods returns the pod names of secondaries with databases
-// in NOT SYNCHRONIZING state, as seen from the primary.
+// in NOT SYNCHRONIZING state, as seen from the primary, and which of them are CONNECTED.
 func (r *SQLServerAvailabilityGroupReconciler) queryNotSynchronizingPods(
 	ctx context.Context,
 	ag *sqlv1alpha1.SQLServerAvailabilityGroup,
 	exec *sqlutil.Executor,
 	saPassword string,
-) []string {
+) (pods []string, connected map[string]bool) {
 	result, err := exec.ExecSQL(ctx, ag.Namespace, ag.Status.PrimaryReplica, containerName, saPassword,
 		sqlutil.NotSynchronizingReplicasSQL(ag.Spec.AGName))
 	if err != nil {
 		logf.FromContext(ctx).Info("Could not query NOT SYNCHRONIZING replicas from primary", "err", err)
-		return nil
+		return nil, nil
 	}
 	agPrefix := ag.Name + "-"
-	var pods []string
+	connected = map[string]bool{}
 	for line := range strings.SplitSeq(result.Stdout, "\n") {
-		replicaName := strings.TrimSpace(line)
-		if replicaName == "" || !strings.HasPrefix(replicaName, agPrefix) {
+		replicaName, state, ok := strings.Cut(strings.TrimSpace(line), "|")
+		if !ok || !strings.HasPrefix(replicaName, agPrefix) {
 			continue
 		}
 		pods = append(pods, replicaName)
+		connected[replicaName] = state == "CONNECTED"
 	}
-	return pods
+	return pods, connected
 }
 
 // failoverHeadlessAG handles the "headless AG" scenario: the recorded primary pod
@@ -2662,7 +2689,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcilePVCReclaimPolicy(ctx con
 // reconcilePVCSize grows every replica's data PVC in place when spec.storage.dataVolumeSize
 // exceeds its current request. Only increases are ever applied — Kubernetes cannot shrink a
 // bound PVC, and the validating webhook already rejects a spec decrease; this reconciler-side
-// check is defense in depth since the webhook is not enabled by the bundled dist/install.yaml
+// check is defense in depth since the webhook can be disabled
 // (see README).
 //
 // The StatefulSet's volumeClaimTemplates entry is intentionally left untouched: that field is

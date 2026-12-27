@@ -212,8 +212,8 @@ WHERE ag.name = '%s'
   AND rs.role_desc = 'RESOLVING';`, escapeSQLString(agName))
 }
 
-// NotSynchronizingReplicasSQL returns a query that lists the replica_server_name
-// of every non-local SECONDARY replica that has at least one database in
+// NotSynchronizingReplicasSQL returns a query that lists "<replica>|<connected_state>"
+// for every non-local SECONDARY replica that has at least one database in
 // NOT SYNCHRONIZING state, as seen from the primary.
 //
 // With CLUSTER_TYPE = EXTERNAL, after a planned or unplanned failover the
@@ -222,7 +222,7 @@ WHERE ag.name = '%s'
 // replicas forces them to re-establish the database mirroring session.
 func NotSynchronizingReplicasSQL(agName string) string {
 	return fmt.Sprintf(`SET NOCOUNT ON;
-SELECT DISTINCT ar.replica_server_name
+SELECT DISTINCT ar.replica_server_name + '|' + ISNULL(rs.connected_state_desc, '')
 FROM sys.availability_groups ag
 JOIN sys.availability_replicas ar ON ag.group_id = ar.group_id
 JOIN sys.dm_hadr_availability_replica_states rs ON ar.replica_id = rs.replica_id

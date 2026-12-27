@@ -158,8 +158,9 @@ const probeScript = `set -o pipefail; SQLCMDPASSWORD="${MSSQL_SA_PASSWORD}" /opt
 // SUSPECT / RECOVERY_PENDING / OFFLINE (errors 823/824/9001). sp_server_diagnostics
 // does NOT surface this (its io_subsystem component can only report clean|warning),
 // so the readiness probe is the signal that flips the pod NotReady and starts the
-// automatic failover timer. It also pulls the broken primary out of the listener
-// Service. Secondaries are exempt because RESTORING/RECOVERING are normal there.
+// automatic failover timer. The listener still publishes the pod until failover,
+// because it includes not-ready pods. Secondaries are exempt because
+// RESTORING/RECOVERING are normal there.
 //
 // Liveness intentionally keeps the plain probeScript: restarting the container
 // would not fix storage and would destroy the errorlog needed for diagnosis.

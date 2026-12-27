@@ -46,17 +46,15 @@ type SQLServerInstanceReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=core,resources=persistentvolumes,verbs=get;list;watch;patch
-// +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
-// +kubebuilder:rbac:groups=core,resources=pods/exec,verbs=create
 
 // Reconcile drives the desired state of a SQLServerInstance.
 func (r *SQLServerInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -690,8 +688,8 @@ func (r *SQLServerInstanceReconciler) reconcilePVCReclaimPolicy(ctx context.Cont
 // reconcilePVCSize grows the instance's data PVC in place when spec.storage.dataVolumeSize
 // exceeds the PVC's current request. Only increases are ever applied — Kubernetes cannot
 // shrink a bound PVC, and the validating webhook already rejects a spec decrease; this
-// reconciler-side check is defense in depth since the webhook is not enabled by the
-// bundled dist/install.yaml (see README).
+// reconciler-side check is defense in depth since the webhook can be disabled
+// (see README).
 //
 // The StatefulSet's volumeClaimTemplates entry is intentionally left untouched: that field
 // is immutable on a live StatefulSet. The CR spec is the source of truth for the existing

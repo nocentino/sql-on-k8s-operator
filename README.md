@@ -62,7 +62,7 @@ The operator provides two custom resources:
 - Docker **17.03+** (or compatible container runtime)
 - kubectl **v1.11.3+**
 - A Kubernetes **v1.11.3+** cluster
-- The operator manages its own AG endpoint certificates — no cert-manager required for the core install (`dist/install.yaml`). [cert-manager](https://cert-manager.io/) **is** required only if you deploy via `make deploy` with the validating admission webhooks enabled.
+- [cert-manager](https://cert-manager.io/) must be installed first. Both `dist/install.yaml` and `make deploy` use it for the admission webhook and metrics certificates. The operator manages the AG endpoint certificates itself.
 
 ### 1. Deploy the operator
 
@@ -192,17 +192,24 @@ spec:
 
 ### Planned failover (preStop hook)
 
-The operator sets a `preStop` lifecycle hook on every SQL Server container. When Kubernetes terminates the primary pod (rolling update, node drain, manual delete with grace period), the hook runs **before** SIGTERM while the pod is still fully alive:
+The operator sets a `preStop` lifecycle hook on every SQL Server container. When Kubernetes terminates a pod (node drain, manual delete with grace period), the hook runs while SQL Server is still fully alive:
 
-1. Query `sys.dm_hadr_availability_replica_states WHERE is_local = 1` to check if this pod is PRIMARY (`role = 1`). Exit immediately if not.
-2. Find a SYNCHRONIZED, CONNECTED secondary by joining replica states with `sys.availability_replicas`.
-3. Connect to the target secondary via its headless service FQDN and issue `sp_set_session_context @key = N'external_cluster', @value = N'yes'; ALTER AVAILABILITY GROUP [AG] FAILOVER`.
-4. The secondary atomically becomes PRIMARY — client connections redirect via the listener with zero dropped transactions.
-5. SIGTERM then fires on the now-demoted pod. Shutting down a secondary is completely benign.
+1. If the pod is PRIMARY, find a HEALTHY, CONNECTED, synchronous secondary and check that it accepts connections.
+2. Take the AG offline on this pod, then promote the secondary. Taking the old primary offline first means two primaries can never exist at the same time. If the promotion fails, this pod is promoted again.
+3. If the pod is a secondary, suspend its databases so the primary stops waiting for it to acknowledge commits.
+4. Shut SQL Server down. The container image does not act on SIGTERM, so without this step SQL Server would run until the grace period ends and then be killed.
 
-If no eligible secondary exists, the hook exits 0 immediately and Kubernetes proceeds with SIGTERM — falling back to unplanned failover. The hook always exits 0 to avoid blocking shutdown.
+If no eligible secondary exists, the failover is skipped. The hook always exits 0 to avoid blocking shutdown, and the pod has a 120 s grace period.
 
-**Net effect:** Rolling updates and node drains behave like planned failovers (~6 s recovery) instead of hard failures (~90 s with connection drops).
+### Pod template changes
+
+Changing the image, `resources`, `nodeSelector`, `tolerations`, `timezone` or `additionalEnvVars` replaces the AG's pods. The operator does this itself (the StatefulSet uses `OnDelete`), because Kubernetes cannot tell whether a replica is synchronized:
+
+1. Restart the secondaries one at a time, waiting for each to synchronize.
+2. Move the primary role to an updated synchronous secondary.
+3. Restart the former primary.
+
+`status.conditions[type=RolloutInProgress]` shows what the rollout is doing or waiting for. If an updated pod does not come back healthy, the rollout stops there and the remaining replicas keep running. Upgrading the operator can also change the pod template and start a rollout.
 
 ### Unplanned failover (automatic promotion)
 
@@ -230,10 +237,11 @@ This catches edge cases where the NotReady timer never fires because the pod is 
 
 After any failover, secondaries may lose database synchronization with the new primary. Their replica role is SECONDARY but databases are stuck in NOT SYNCHRONIZING state. The operator handles this with two-tier escalation:
 
-1. Re-issue `SET (ROLE = SECONDARY)` to force re-establishment of the database mirroring session. The **primary guard** ensures the operator never re-seats the pod recorded as the current primary — stale DMV data after a planned failover can briefly report the new primary as a NOT SYNCHRONIZING secondary.
-2. If the replica is actively seeding (automatic seeding has not yet delivered all databases), the operator skips re-seating to avoid destabilising the data transfer.
-3. If the replica remains NOT SYNCHRONIZING for 15 s despite successful re-seats, restart its HADR endpoint (clears collateral damage from bilateral restarts affecting bystander replicas).
-4. If still NOT SYNCHRONIZING at 30 s, escalate to bilateral restart (secondary + primary endpoints). Reset the timer and repeat the cycle.
+1. If a restart left the databases suspended, resume them. This is usually all a restarted replica needs.
+2. Otherwise re-issue `SET (ROLE = SECONDARY)` to force re-establishment of the database mirroring session. The **primary guard** ensures the operator never re-seats the pod recorded as the current primary — stale DMV data after a planned failover can briefly report the new primary as a NOT SYNCHRONIZING secondary.
+3. If the replica is actively seeding (automatic seeding has not yet delivered all databases), the operator skips re-seating to avoid destabilising the data transfer.
+4. If the replica is still DISCONNECTED after 15 s, restart its HADR endpoint; after 30 s, restart the endpoints on both the secondary and the primary.
+5. A replica that is CONNECTED is left alone for 90 s after each re-seat, because SQL Server needs that long to resynchronize and every re-seat starts it over. Endpoint restarts follow only after 180 s and 270 s.
 
 This layered approach handles direct connectivity failures, collateral damage from primary endpoint restarts, and transient DMV inconsistencies after role transitions.
 
@@ -345,7 +353,7 @@ kubectl patch sqlag mssql-ag --type=merge -p '{"spec":{"storage":{"dataVolumeSiz
 
 **Admission time:** the validating webhook allows `spec.storage.dataVolumeSize` to increase only when the bound StorageClass (explicit `storageClassName`, or the cluster's default StorageClass when unset) has `allowVolumeExpansion: true`. Decreases are always rejected — Kubernetes cannot shrink a PVC.
 
-**Reconcile time:** on every reconcile the operator compares each replica's PVC size against `spec.storage.dataVolumeSize` and patches `spec.resources.requests.storage` directly on any PVC that is smaller than desired. This is a defense-in-depth check independent of the webhook (which is not enabled by the bundled `dist/install.yaml` — see [Admission Webhooks](#admission-webhooks)): if the bound StorageClass doesn't support expansion, the operator does not attempt the patch and instead surfaces a `StorageResizing=False` condition with reason `ExpansionUnsupported`. For a `SQLServerAvailabilityGroup`, every replica's PVC is patched — there is no rolling/staged resize; all replicas grow together.
+**Reconcile time:** on every reconcile the operator compares each replica's PVC size against `spec.storage.dataVolumeSize` and patches `spec.resources.requests.storage` directly on any PVC that is smaller than desired. This is a defense-in-depth check independent of the webhook (which can be disabled — see [Admission Webhooks](#admission-webhooks)): if the bound StorageClass doesn't support expansion, the operator does not attempt the patch and instead surfaces a `StorageResizing=False` condition with reason `ExpansionUnsupported`. For a `SQLServerAvailabilityGroup`, every replica's PVC is patched — there is no rolling/staged resize; all replicas grow together.
 
 **Status:** `status.conditions[type=StorageResizing]` reflects progress:
 
@@ -383,7 +391,7 @@ When deployed via `make deploy` (or any kustomize overlay that includes `config/
 
 `SQLServerInstance` is validated with the same pattern: `edition`, `storage.storageClassName`, and `storage.accessModes` are immutable after creation; `storage.dataVolumeSize` may only increase, gated on StorageClass expansion support (see [Volume Expansion](#volume-expansion)).
 
-Webhook certificates are provisioned by cert-manager (see `config/certmanager/`) and injected into the `ValidatingWebhookConfiguration` via the standard `cert-manager.io/inject-ca-from` annotation. The webhook is not enabled by the bundled `dist/install.yaml`; use the kustomize overlay if you want admission-time validation.
+Webhook certificates are provisioned by cert-manager (see `config/certmanager/`) and injected into the `ValidatingWebhookConfiguration` via the standard `cert-manager.io/inject-ca-from` annotation. `dist/install.yaml` includes the webhook. To run without it, set `ENABLE_WEBHOOKS=false` on the manager and delete the `ValidatingWebhookConfiguration`; otherwise the API server rejects every change to these resources.
 
 ## API Reference
 

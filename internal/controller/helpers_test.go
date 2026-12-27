@@ -272,6 +272,21 @@ func TestClearRecoveredReplicas(t *testing.T) {
 	}
 }
 
+func TestReseatDue(t *testing.T) {
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "ns"}}
+	r, now := &SQLServerAvailabilityGroupReconciler{}, time.Now()
+	if !r.reseatDue(ag, "ag-1", now) {
+		t.Error("the first re-seat must not wait")
+	}
+	r.reseatFirstFailureTime.Store(lastReseatKey(ag, "ag-1"), now)
+	if r.reseatDue(ag, "ag-1", now.Add(reseatCooldown-time.Second)) {
+		t.Error("a re-seat during the cooldown would restart the resynchronization")
+	}
+	if !r.reseatDue(ag, "ag-1", now.Add(reseatCooldown)) {
+		t.Error("a replica that is still stuck after the cooldown must be re-seated")
+	}
+}
+
 func TestPodNameForReplica(t *testing.T) {
 	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "mssql-ag"},

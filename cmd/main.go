@@ -207,15 +207,14 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "SQLServerAvailabilityGroup")
 		os.Exit(1)
 	}
-	// nolint:goconst
-	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+	webhooksEnabled := os.Getenv("ENABLE_WEBHOOKS") != "false"
+	if webhooksEnabled {
 		if err := webhookv1alpha1.SetupSQLServerInstanceWebhookWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "SQLServerInstance")
 			os.Exit(1)
 		}
 	}
-	// nolint:goconst
-	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+	if webhooksEnabled {
 		if err := webhookv1alpha1.SetupSQLServerAvailabilityGroupWebhookWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "SQLServerAvailabilityGroup")
 			os.Exit(1)
@@ -229,7 +228,12 @@ func main() {
 	}
 	// Gate readiness on the webhook server's TLS listener so the pod isn't marked Ready
 	// (and added as a webhook Service endpoint) before it can actually serve webhook calls.
-	if err := mgr.AddReadyzCheck("readyz", mgr.GetWebhookServer().StartedChecker()); err != nil {
+	readyCheck := healthz.Ping
+	if webhooksEnabled {
+		// GetWebhookServer also registers the server, which exits without certificates.
+		readyCheck = mgr.GetWebhookServer().StartedChecker()
+	}
+	if err := mgr.AddReadyzCheck("readyz", readyCheck); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}
