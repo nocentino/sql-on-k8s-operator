@@ -1574,6 +1574,10 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			continue
 		}
 
+		if r.seedInterrupted(ctx, ag, exec, saPassword, podName) {
+			continue
+		}
+
 		// Only skip a re-seat when SQL Server reports an active automatic
 		// seeding operation for this secondary in sys.dm_hadr_automatic_seeding.
 		// SET (ROLE = SECONDARY) during an active seed cancels the VDI restore
@@ -1664,6 +1668,37 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 		}
 	}
 	return hadAny, nil
+}
+
+// seedInterruptedAfter leaves time for a finished seed to be joined to the AG.
+const seedInterruptedAfter = time.Minute
+
+func seedInterruptedKey(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) string {
+	return ag.Namespace + "/" + ag.Name + "/" + podName + "/seedInterrupted"
+}
+
+// seedInterrupted reports whether the pod holds a partial copy that no seed is writing to. The primary may
+// still show that seed as running. Recovery means dropping the copy, so that is left to the user.
+func (r *SQLServerAvailabilityGroupReconciler) seedInterrupted(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword, podName string,
+) bool {
+	database, err := exec.GetInterruptedSeed(ctx, ag.Namespace, podName, containerName, saPassword)
+	if err != nil {
+		return false
+	}
+	key := seedInterruptedKey(ag, podName)
+	if database == "" {
+		r.reseatFirstFailureTime.Delete(key)
+		return false
+	}
+	raw, _ := r.reseatFirstFailureTime.LoadOrStore(key, time.Now())
+	if first, ok := raw.(time.Time); ok && time.Since(first) >= seedInterruptedAfter {
+		logf.FromContext(ctx).Info("Seeding was interrupted; manual intervention required", "pod", podName, "database", database)
+		r.patchReplicaRecoveryFailed(ctx, ag, "SeedingInterrupted", fmt.Sprintf(
+			"Seeding of database %s to %s was interrupted; drop the incomplete copy on that replica and restart seeding, see README",
+			database, podName))
+	}
+	return true
 }
 
 // isReverting reports whether the pod is undoing log the new primary never received. Dropping its
@@ -1798,6 +1833,7 @@ func (r *SQLServerAvailabilityGroupReconciler) clearRecoveredReplicas(
 		r.reseatFirstFailureTime.Delete(ag.Namespace + "/" + ag.Name + "/" + s.Name + "/notSyncStuck")
 		r.reseatFirstFailureTime.Delete(bilateralAttemptsKey(ag, s.Name))
 		r.reseatFirstFailureTime.Delete(lastReseatKey(ag, s.Name))
+		r.reseatFirstFailureTime.Delete(seedInterruptedKey(ag, s.Name))
 	}
 	return allHealthy
 }
@@ -1874,7 +1910,9 @@ func (r *SQLServerAvailabilityGroupReconciler) shouldAttemptBilateralRestart(
 		// Surface the exhaustion once per operator lifetime via the AG status
 		// so operators can see it in `kubectl describe`. Re-patching on every
 		// reconcile is cheap because the condition type/status are stable.
-		r.patchReplicaRecoveryFailed(ctx, ag, podName, state.count)
+		r.patchReplicaRecoveryFailed(ctx, ag, "BilateralRestartLimitReached", fmt.Sprintf(
+			"Replica %s remained NOT SYNCHRONIZING after %d bilateral endpoint restarts; manual intervention required",
+			podName, state.count))
 		log.Info("Bilateral restart limit reached; manual intervention required",
 			"pod", podName, "attempts", state.count)
 		return false
@@ -1910,22 +1948,21 @@ func (r *SQLServerAvailabilityGroupReconciler) recordBilateralRestart(
 }
 
 // patchReplicaRecoveryFailed sets a Degraded condition on the AG so operators
-// can see that automatic bilateral-restart recovery has been abandoned for a
+// can see that automatic recovery has been abandoned for a
 // given replica. Errors are swallowed; the status patch is a best-effort
 // signal and must not block the reconcile loop.
 func (r *SQLServerAvailabilityGroupReconciler) patchReplicaRecoveryFailed(
 	ctx context.Context,
 	ag *sqlv1alpha1.SQLServerAvailabilityGroup,
-	podName string,
-	attempts int,
+	reason, message string,
 ) {
 	log := logf.FromContext(ctx)
 	patch := client.MergeFrom(ag.DeepCopy())
 	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
 		Type:               "ReplicaRecoveryFailed",
 		Status:             metav1.ConditionTrue,
-		Reason:             "BilateralRestartLimitReached",
-		Message:            fmt.Sprintf("Replica %s remained NOT SYNCHRONIZING after %d bilateral endpoint restarts; manual intervention required", podName, attempts),
+		Reason:             reason,
+		Message:            message,
 		ObservedGeneration: ag.Generation,
 		LastTransitionTime: metav1.Now(),
 	})

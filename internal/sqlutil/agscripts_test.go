@@ -149,6 +149,18 @@ func TestActiveAutomaticSeedingSQL(t *testing.T) {
 	}
 }
 
+func TestParseInterruptedSeed(t *testing.T) {
+	if db, err := parseInterruptedSeed("\n---\nINTERRUPTED|testdb\n"); db != "testdb" || err != nil {
+		t.Errorf("interrupted seed = %q, %v", db, err)
+	}
+	if db, err := parseInterruptedSeed("\n---\nINTERRUPTED|\n"); db != "" || err != nil {
+		t.Errorf("no interrupted seed = %q, %v", db, err)
+	}
+	if _, err := parseInterruptedSeed(""); err == nil {
+		t.Error("missing output must be an error")
+	}
+}
+
 func TestParseRevertProgress(t *testing.T) {
 	if kb, reverting, err := parseRevertProgress("\n---\nREVERTING|1|208912\n"); kb != 208912 || !reverting || err != nil {
 		t.Errorf("reverting replica = %d, %v, %v", kb, reverting, err)

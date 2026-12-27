@@ -239,7 +239,7 @@ After any failover, secondaries may lose database synchronization with the new p
 
 1. If a restart left the databases suspended, resume them. This is usually all a restarted replica needs.
 2. Otherwise re-issue `SET (ROLE = SECONDARY)` to force re-establishment of the database mirroring session. The **primary guard** ensures the operator never re-seats the pod recorded as the current primary — stale DMV data after a planned failover can briefly report the new primary as a NOT SYNCHRONIZING secondary.
-3. If the replica is actively seeding (automatic seeding has not yet delivered all databases), the operator skips re-seating to avoid destabilising the data transfer.
+3. If the replica is actively seeding (automatic seeding has not yet delivered all databases), the operator skips re-seating to avoid destabilising the data transfer. If SQL Server restarted during seeding, the seed cannot continue; the operator then sets the condition `ReplicaRecoveryFailed` with reason `SeedingInterrupted`, see [Restart an interrupted seed](#restart-an-interrupted-seed).
 4. If the replica is still DISCONNECTED after 15 s, restart its HADR endpoint; after 30 s, restart the endpoints on both the secondary and the primary.
 5. A replica that is CONNECTED is left alone for 90 s after each re-seat, because SQL Server needs that long to resynchronize and every re-seat starts it over. Endpoint restarts follow only after 180 s and 270 s.
 
@@ -542,18 +542,33 @@ sqlcmd -S localhost,1433 -U sa -P 'YourStrong!Passw0rd' -Q \
        ON rs.replica_id = drs.replica_id AND drs.is_local = 0
    ORDER BY rs.role_desc, r.replica_server_name"
 
-# Automatic seeding progress (rows disappear when complete)
+# Automatic seeding history and state
 sqlcmd -S localhost,1433 -U sa -P 'YourStrong!Passw0rd' -Q \
-  "SELECT r.replica_server_name, das.current_state,
-          das.transferred_size_bytes
+  "SELECT r.replica_server_name, das.current_state, das.failure_state_desc,
+          das.start_time, das.completion_time
    FROM sys.dm_hadr_automatic_seeding das
-   JOIN sys.availability_replicas r ON das.remote_id = r.replica_id"
+   JOIN sys.availability_replicas r ON das.ag_remote_replica_id = r.replica_id"
 
 # Connect directly to a specific pod (bypass listener)
 kubectl port-forward pod/mssql-ag-1 14331:1433 &
 sqlcmd -S localhost,14331 -U sa -P 'YourStrong!Passw0rd' \
   -Q "SELECT @@SERVERNAME, role_desc FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1"
 kill %1
+```
+
+### Availability Group — restart an interrupted seed
+
+<a id="restart-an-interrupted-seed"></a>
+
+Check the replica's error log first: running out of memory (Msg 701) is a common cause, and the next seed fails the same way until `memory.memorylimitmb` and the memory limit are raised.
+
+```sql
+-- On the replica named in the condition: the copy is incomplete and still RESTORING
+DROP DATABASE [mydb];
+
+-- On the primary: cancel the old seed, then start a new one
+ALTER AVAILABILITY GROUP [AG1] MODIFY REPLICA ON N'mssql-ag-2' WITH (SEEDING_MODE = MANUAL);
+ALTER AVAILABILITY GROUP [AG1] MODIFY REPLICA ON N'mssql-ag-2' WITH (SEEDING_MODE = AUTOMATIC);
 ```
 
 ### Availability Group — failover

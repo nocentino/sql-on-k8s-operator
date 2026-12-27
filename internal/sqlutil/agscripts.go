@@ -487,6 +487,17 @@ WHERE ag.name = '%s'
 		escapeSQLString(agName), escapeSQLString(secondaryReplicaName))
 }
 
+// InterruptedSeedSQL returns "INTERRUPTED|<database>" for a partial copy of an AG database that never
+// joined the AG while no seed is running on this replica, or "INTERRUPTED|" when there is none.
+func InterruptedSeedSQL() string {
+	return `SET NOCOUNT ON;
+SELECT 'INTERRUPTED|' + ISNULL(MIN(d.name), '')
+FROM sys.databases d
+JOIN sys.availability_databases_cluster adc ON adc.database_name = d.name
+WHERE d.state_desc = 'RESTORING' AND d.replica_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM sys.dm_hadr_physical_seeding_stats WHERE end_time_utc IS NULL);`
+}
+
 // RevertProgressSQL returns "REVERTING|<databases>|<KB left to undo>" for the local replica.
 func RevertProgressSQL() string {
 	return `SET NOCOUNT ON;

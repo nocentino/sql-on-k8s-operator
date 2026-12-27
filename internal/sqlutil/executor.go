@@ -296,6 +296,24 @@ func parseLocalReplicaState(stdout string) (LocalReplicaState, error) {
 	return LocalReplicaState{}, nil
 }
 
+// GetInterruptedSeed returns the AG database whose seed to this pod was interrupted, or "".
+func (e *Executor) GetInterruptedSeed(ctx context.Context, namespace, podName, containerName, saPassword string) (string, error) {
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, InterruptedSeedSQL())
+	if err != nil {
+		return "", err
+	}
+	return parseInterruptedSeed(res.Stdout)
+}
+
+func parseInterruptedSeed(stdout string) (string, error) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if database, ok := strings.CutPrefix(strings.TrimSpace(line), "INTERRUPTED|"); ok {
+			return database, nil
+		}
+	}
+	return "", fmt.Errorf("no seed state in output %q", stdout)
+}
+
 // GetRevertProgress reports whether the pod has databases in REVERTING state and how much is left to undo.
 func (e *Executor) GetRevertProgress(ctx context.Context, namespace, podName, containerName, saPassword string) (remainingKB int64, reverting bool, err error) {
 	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, RevertProgressSQL())
