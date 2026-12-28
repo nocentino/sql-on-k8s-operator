@@ -111,10 +111,7 @@ func RemoveReplicaSQL(agName, replicaName string) string {
 
 // AddReplicaSQL returns T-SQL to add a replica back to the AG (run on the primary).
 func AddReplicaSQL(agName string, replica AGReplicaInput, endpointPort int32, clusterType string) string {
-	availMode := "SYNCHRONOUS_COMMIT"
-	if replica.AvailabilityMode == "AsynchronousCommit" {
-		availMode = "ASYNCHRONOUS_COMMIT"
-	}
+	availMode := replica.Config().AvailabilityMode
 	failoverMode := "MANUAL"
 	if clusterType != clusterTypeNone {
 		failoverMode = "EXTERNAL"
@@ -383,10 +380,7 @@ func CreateAGSQL(agName, clusterType string, replicas []AGReplicaInput, endpoint
 
 	var replicaDefs strings.Builder
 	for i, r := range replicas {
-		availMode := "SYNCHRONOUS_COMMIT"
-		if r.AvailabilityMode == "AsynchronousCommit" {
-			availMode = "ASYNCHRONOUS_COMMIT"
-		}
+		availMode := r.Config().AvailabilityMode
 		// With CLUSTER_TYPE = EXTERNAL, SQL Server requires FAILOVER_MODE = EXTERNAL on
 		// every replica (Msg 47102 is returned if any replica uses FAILOVER_MODE = MANUAL).
 		// With CLUSTER_TYPE = NONE, the only valid value is MANUAL.

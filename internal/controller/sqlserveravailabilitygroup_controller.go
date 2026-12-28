@@ -92,6 +92,8 @@ const (
 	// Defined as a named constant to satisfy goconst and give callsites a self-documenting name.
 	agClusterTypeNone = "NONE"
 
+	agHealthy = "HEALTHY"
+
 	// maxBilateralRestarts caps how many bilateral HADR endpoint restarts the
 	// operator issues against a single stuck secondary before giving up and
 	// surfacing a ReplicaRecoveryFailed condition for operator intervention.
@@ -1082,7 +1084,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 		// Count healthy replicas to determine overall availability.
 		healthyCount := 0
 		for _, s := range statuses {
-			if s.Connected && s.SynchronizationState == "HEALTHY" {
+			if s.Connected && s.SynchronizationState == agHealthy {
 				healthyCount++
 			}
 		}
@@ -1396,7 +1398,7 @@ func (r *SQLServerAvailabilityGroupReconciler) selectFailoverTarget(ctx context.
 		}
 
 		log.Info("Candidate synchronous replica sync health", "pod", podName, "health", health)
-		if health == "HEALTHY" {
+		if health == agHealthy {
 			// All databases SYNCHRONIZED — ideal target, no data loss.
 			return podName, nil
 		}
@@ -1825,7 +1827,7 @@ func (r *SQLServerAvailabilityGroupReconciler) clearRecoveredReplicas(
 ) (allHealthy bool) {
 	allHealthy = len(ag.Status.ReplicaStatuses) > 0
 	for _, s := range ag.Status.ReplicaStatuses {
-		if s.SynchronizationState != "HEALTHY" || slices.Contains(notSyncPods, s.Name) {
+		if s.SynchronizationState != agHealthy || slices.Contains(notSyncPods, s.Name) {
 			allHealthy = false
 			continue
 		}

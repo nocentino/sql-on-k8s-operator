@@ -68,7 +68,7 @@ func secondaryIsHealthy(spec sqlv1alpha1.AGReplicaSpec, o replicaObservation) bo
 		return false
 	}
 	// SQL Server reports NOT_HEALTHY for an AG that has no databases.
-	if o.Health != "HEALTHY" && o.Databases > 0 {
+	if o.Health != agHealthy && o.Databases > 0 {
 		return false
 	}
 	return spec.AvailabilityMode == sqlv1alpha1.AsynchronousCommit || o.FailoverReady

@@ -241,8 +241,8 @@ func TestClearRecoveredReplicas(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "ns"},
 		Status: sqlv1alpha1.SQLServerAvailabilityGroupStatus{
 			ReplicaStatuses: []sqlv1alpha1.AGReplicaStatus{
-				{Name: "ag-0", SynchronizationState: "HEALTHY"},
-				{Name: "ag-1", SynchronizationState: "HEALTHY"},
+				{Name: "ag-0", SynchronizationState: agHealthy},
+				{Name: "ag-1", SynchronizationState: agHealthy},
 				{Name: "ag-2", SynchronizationState: ""},
 			},
 		},
@@ -266,7 +266,7 @@ func TestClearRecoveredReplicas(t *testing.T) {
 		t.Error("bilateral attempts were reset for unreachable ag-2")
 	}
 
-	ag.Status.ReplicaStatuses[2].SynchronizationState = "HEALTHY"
+	ag.Status.ReplicaStatuses[2].SynchronizationState = agHealthy
 	if !r.clearRecoveredReplicas(ag, nil) {
 		t.Error("allHealthy = false when every replica is HEALTHY")
 	}

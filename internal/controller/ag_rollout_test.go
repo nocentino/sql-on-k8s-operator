@@ -35,8 +35,8 @@ func TestNextRolloutStep(t *testing.T) {
 		return replicaObservation{Pod: pod, Reachable: true, LocalReplicaState: sqlutil.LocalReplicaState{
 			Role: role, Health: health, Connected: health != "", FailoverReady: ready, Databases: 1}}
 	}
-	primary := func(pod string) replicaObservation { return view(pod, agRolePrimary, "HEALTHY", true) }
-	synced := func(pod string) replicaObservation { return view(pod, agRoleSecondary, "HEALTHY", true) }
+	primary := func(pod string) replicaObservation { return view(pod, agRolePrimary, agHealthy, true) }
+	synced := func(pod string) replicaObservation { return view(pod, agRoleSecondary, agHealthy, true) }
 	behind := func(pod string) replicaObservation { return view(pod, agRoleSecondary, "NOT_HEALTHY", false) }
 	down := func(pod string) replicaObservation { return replicaObservation{Pod: pod} }
 	oldPod := func(pod string) rolloutPod { return rolloutPod{Name: pod, Settled: true, Ready: true, Outdated: true} }
@@ -82,7 +82,7 @@ func TestNextRolloutStep(t *testing.T) {
 			observations: []replicaObservation{primary("ag-0"), behind("ag-1"), synced("ag-2")}, want: rolloutRestart, wantPod: "ag-1"},
 		{name: "async replica is never promoted", replicas: []sqlv1alpha1.AGReplicaSpec{syncAuto, async, syncAuto},
 			pods:         []rolloutPod{oldPod("ag-0"), newPod("ag-1"), newPod("ag-2")},
-			observations: []replicaObservation{primary("ag-0"), view("ag-1", agRoleSecondary, "HEALTHY", false), synced("ag-2")}, want: rolloutSwitchover, wantPod: "ag-2"},
+			observations: []replicaObservation{primary("ag-0"), view("ag-1", agRoleSecondary, agHealthy, false), synced("ag-2")}, want: rolloutSwitchover, wantPod: "ag-2"},
 		{name: "no primary: failover goes first", replicas: []sqlv1alpha1.AGReplicaSpec{syncAuto, syncAuto},
 			pods:         []rolloutPod{oldDown("ag-0"), newPod("ag-1")},
 			observations: []replicaObservation{down("ag-0"), synced("ag-1")}, want: rolloutWait},
