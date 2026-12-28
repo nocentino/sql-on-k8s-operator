@@ -37,9 +37,10 @@ set_policy '"AllowWrites"' || abort "could not set the policy"
 
 say ""
 say "=== Lose the secondary ==="
-for n in $(kubectl get nodes -o jsonpath='{range .items[?(@.spec.unschedulable!=true)]}{.metadata.name}{"\n"}{end}'); do
+for n in $(kubectl get nodes --field-selector spec.unschedulable=false -o jsonpath='{.items[*].metadata.name}'); do
     kubectl cordon "$n" >/dev/null && CORDONED="$CORDONED $n"
 done
+[ -n "$CORDONED" ] || abort "no node was cordoned"
 write_check_reset
 start=$SECONDS
 kubectl exec "$LOST" -c mssql -- bash -c 'kill -9 $(pgrep -x sqlservr)' 2>/dev/null

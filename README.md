@@ -209,7 +209,9 @@ Changing the image, `resources`, `nodeSelector`, `tolerations`, `mssqlConf`, `ti
 2. Move the primary role to an updated synchronous secondary.
 3. Restart the former primary.
 
-`status.conditions[type=RolloutInProgress]` shows what the rollout is doing or waiting for. If an updated pod does not come back healthy, the rollout stops there and the remaining replicas keep running. Upgrading the operator can also change the pod template and start a rollout.
+`status.conditions[type=RolloutInProgress]` shows what the rollout is doing or waiting for. If an updated pod does not come back healthy, the rollout stops there and the remaining replicas keep running.
+
+**Upgrading the operator:** when a new operator version changes the pod template, every AG goes through this rollout once, right after the upgrade. Plan it for a time when one short failover per AG is acceptable.
 
 ### Unplanned failover (automatic promotion)
 
@@ -285,9 +287,29 @@ Deploying with exactly one primary and one synchronous secondary is fully suppor
 
 Even with `requiredSynchronizedSecondariesToCommit` left unset (default), a `SynchronousCommit` secondary that has not been definitively marked disconnected keeps the primary waiting on `HADR_SYNC_COMMIT` for its commit acknowledgment — this is SQL Server's own Always On behavior, not something the operator introduces. In testing on AKS, killing the sole secondary during active writes stalled a subsequent write on the primary for several minutes, bounded by how long the operator's [NOT SYNCHRONIZING recovery](#post-failover-not-synchronizing-recovery) ladder (re-seat → HADR endpoint restart → bilateral restart) took to reconnect it — reads were unaffected until the pending write's schema lock caused other sessions on the same database to stall too. With 3+ replicas this isn't visible because the primary always has another synchronized partner to fall back on.
 
-The operator intentionally does **not** auto-demote a stalled secondary to `ASYNCHRONOUS_COMMIT` to unblock the primary — trading durability for availability is an administrator decision, not one the operator should make silently.
+The operator does **not** switch a lost secondary to `ASYNCHRONOUS_COMMIT` unless you ask for it: trading durability for availability is an administrator decision. To opt in, see [Allowing writes without a lost secondary](#allowing-writes-without-a-lost-secondary-unavailablesecondarypolicy).
 
 **Recommendation:** use 3+ replicas if write availability during a single secondary outage matters. If you do use a 2-replica AG, leave `requiredSynchronizedSecondariesToCommit` unset (setting it to 1 only makes the stall worse, since the primary would never proceed until the secondary reconnects) and expect a multi-minute write stall as a possible outcome of any secondary disruption.
+
+### Allowing writes without a lost secondary: `unavailableSecondaryPolicy`
+
+Off by default. Enable it per AG if writes matter more to you than a second copy of every write:
+
+```yaml
+spec:
+  clusterType: EXTERNAL
+  unavailableSecondaryPolicy: AllowWrites   # default: BlockWrites
+```
+
+It can be changed at any time and restarts nothing. With `AllowWrites`:
+
+1. When a synchronous secondary has been disconnected from the primary for 30 s, the operator makes it asynchronous, so the primary stops waiting for it. It is listed in `status.degradedReplicas`, and the condition `ReplicaDegraded` is `True`.
+2. When it is back and has caught up, the operator makes it synchronous again.
+3. Until then the operator never promotes it. It missed confirmed writes without knowing it, so SQL Server itself would accept a failover to it.
+
+**The risk:** in a 2-replica AG, everything written in that time exists only on the primary. If the primary's volume is lost before the secondary has caught up, those writes are lost. If only the primary's pod fails, no data is lost, but the AG is down until the pod is back.
+
+A secondary is not made asynchronous if fewer than `requiredSynchronizedSecondariesToCommit` others would remain, so in a 2-replica AG leave that at 0 or unset.
 
 ### `FailoverBlocked` status condition
 
@@ -304,21 +326,58 @@ ALTER AVAILABILITY GROUP [AG1] FAILOVER;
 
 This mirrors the promote action in Microsoft's [mssql-server-ha](https://github.com/microsoft/mssql-server-ha) ag-helper. SQL Server verifies from its local copy of the AG configuration that the target replica had received every committed transaction. If not, it rejects the command with **error 41142** and the operator retries on the next reconcile. `FORCE_FAILOVER_ALLOW_DATA_LOSS` is never used.
 
-**To move the primary yourself, delete the primary pod** (`kubectl delete pod <primary>`). The preStop hook then fails over safely.
+### Manual failover and data loss
 
-If you fail over in SQL Server instead, take the old primary offline first. SQL Server does not stop it by itself: until the operator notices, up to 60 s later, it keeps confirming writes that the new primary never receives, and those writes are lost.
+**To move the primary, delete the primary pod.** Do not run `ALTER AVAILABILITY GROUP ... FAILOVER` on its own: it can lose confirmed writes, even with synchronous replicas.
+
+With `CLUSTER_TYPE = EXTERNAL`, SQL Server leaves it to the cluster manager to stop the old primary. A `FAILOVER` that you run yourself only promotes the new one. Until the operator notices, up to 60 s later, both are primary, and clients that are still connected to the old one can keep writing to it. When it rejoins as a secondary, those writes are undone.
+
+| What you do | Can confirmed writes be lost? |
+|---|---|
+| Delete the primary pod, drain its node, or change the pod template | No. The old primary is taken offline before the new one is promoted |
+| Automatic failover by the operator | No. Only a replica that SQL Server accepts as synchronized is promoted |
+| `FAILOVER` on a secondary while the old primary is running | **Yes**, everything the old primary confirms until the operator stops it |
+| `FAILOVER` on a secondary listed in `status.degradedReplicas` | **Yes**, everything it missed. SQL Server may accept the command |
+| `FORCE_FAILOVER_ALLOW_DATA_LOSS`, or promoting an asynchronous replica | **Yes**, everything the replica had not received |
+
+#### Procedure
+
+1. Check that all replicas are healthy and that `degradedReplicas` is empty:
+
+   ```bash
+   kubectl get sqlag mssql-ag -o jsonpath='{.status.primaryReplica}{"\n"}{.status.degradedReplicas}{"\n"}{range .status.replicaStatuses[*]}{.name} {.role} {.synchronizationState}{"\n"}{end}'
+   ```
+
+2. Delete the primary pod. Do not add `--force` or `--grace-period=0`: the preStop hook needs the time to fail over.
+
+   ```bash
+   kubectl delete pod "$(kubectl get sqlag mssql-ag -o jsonpath='{.status.primaryReplica}')"
+   ```
+
+3. Repeat step 1 until there is a new primary and every replica is `HEALTHY`.
+
+#### If you must use T-SQL
+
+Use this to choose the new primary, or to fail over without restarting a pod. Take the old primary offline **first**, and run the steps without a pause, because the AG has no primary in between:
 
 ```sql
--- 1. On the old primary
+-- 1. On the primary: the target must be SYNCHRONIZED for every database
+SELECT ar.replica_server_name, d.database_name, d.is_failover_ready
+FROM sys.dm_hadr_database_replica_cluster_states d
+JOIN sys.availability_replicas ar ON ar.replica_id = d.replica_id;
+
+-- 2. On the primary: stop accepting writes
 ALTER AVAILABILITY GROUP [AG1] OFFLINE;
 
--- 2. On a SYNCHRONIZED secondary
+-- 3. On the target
 EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
 ALTER AVAILABILITY GROUP [AG1] FAILOVER;
 
--- 3. On the old primary, so that the new one does not wait for it
+-- 4. On the old primary, so that the new one does not wait for it
 ALTER AVAILABILITY GROUP [AG1] SET (ROLE = SECONDARY);
 ```
+
+If step 3 fails, run its two statements on the old primary to put it back into service.
 
 ### Typical planned failover timeline
 
@@ -450,6 +509,7 @@ Webhook certificates are provisioned by cert-manager (see `config/certmanager/`)
 | `automaticFailover.failoverThresholdSeconds` | int32 | `30` | Seconds the primary must be continuously unhealthy before an automatic failover is triggered (minimum 10) |
 | `automaticFailover.healthThreshold` | string | `system` | SQL Server internal health sensitivity: `system` (default), `resource`, or `query_processing` — see [Automatic Failover](#automatic-failover) |
 | `requiredSynchronizedSecondariesToCommit` | int32 | — | Sets `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT`; guarantees N synchronous secondaries have hardened the log before commit. Must be `<= (SynchronousCommit replicas - 1)`. See [Automatic Failover](#automatic-failover) |
+| `unavailableSecondaryPolicy` | string | `BlockWrites` | `BlockWrites` or `AllowWrites`: whether the primary may continue without a lost synchronous secondary, see [Allowing writes without a lost secondary](#allowing-writes-without-a-lost-secondary-unavailablesecondarypolicy) |
 | `listener` | ListenerSpec | — | Read-write Service pointing at the current PRIMARY |
 | `readOnlyListener` | ListenerSpec | — | Read-only Service pointing at readable SECONDARY replicas |
 | `resources` | ResourceRequirements | — | CPU and memory requests/limits per replica |
@@ -475,6 +535,7 @@ Webhook certificates are provisioned by cert-manager (see `config/certmanager/`)
 | `primaryReplica` | string | Pod name of the current PRIMARY replica |
 | `phase` | string | Overall lifecycle phase |
 | `bootstrapAttempts` | int32 | Number of DROP-and-recreate bootstrap retries; resets to `0` on success and caps at 3 before surfacing `BootstrapFailed` |
+| `degradedReplicas` | []string | Synchronous replicas that are asynchronous for now and are not promoted (`unavailableSecondaryPolicy: AllowWrites`) |
 | `replicaStatuses` | []AGReplicaStatus | Per-replica role, synchronization state, and connectivity |
 | `conditions` | []Condition | Includes `BootstrapFailed` when the circuit breaker trips after repeated bootstrap failures |
 

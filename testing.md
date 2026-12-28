@@ -103,6 +103,7 @@ These tests change the AG instead of breaking it. Each one writes through the li
 | **Test H — Recreate the AG resource** | `test-h-recreate-ag.sh` | Delete the resource while pod-0 is not the primary, then apply it again over the same volumes | Same primary, same AG id, volumes kept |
 | **Test I — Add a replica** | `test-i-add-replica.sh` | Add a replica, fail over to it and back, then change its availability mode and readable setting. Also tries to insert one in the middle of the list | It joins with the same data, can be the primary, SQL Server has the new settings, the insert is rejected |
 | **Test J — Interrupted seeding** | `test-j-interrupted-seed.sh` | Kill the last replica while it is being seeded | The operator drops the incomplete copy and seeds again; no manual steps, no confirmed write is lost |
+| **Test K — Lost secondary** | `test-k-lost-secondary.sh` | Set `unavailableSecondaryPolicy: AllowWrites`, lose a secondary, and let it return while the primary is frozen | Writes continue without it, it is not promoted, and it is synchronous again at the end |
 
 All of them also require that no confirmed write is lost and that every replica is healthy at the end.
 
@@ -121,6 +122,7 @@ kubectl apply -f config/samples/sql_v1alpha1_sqlserveravailabilitygroup_3sync.ya
 - Run test I last. Replicas cannot be removed, so the AG keeps the new one. It is left asynchronous, and test E does not start unless every replica is synchronous. The cluster needs room for one more SQL Server pod.
 - Tests H and I report some write pauses without checking them. Test H stops all pods. Test I fails over directly in SQL Server, and the listener only follows once the operator notices the new primary (48 to 59 s when tested).
 - Test J drops `testdb` on the last replica and adds about 1 GB of rows if the database is smaller, because a small database is seeded before the pod can be killed.
+- Test K cordons every node for a few minutes, so other pods cannot be scheduled in that time. It matters most with exactly 2 replicas.
 - Tests I and J seed a full copy of the database. If SQL Server restarts with Msg 701 during seeding, raise the memory limit, see [the README](README.md#restart-an-interrupted-seed).
 
 ## Confirmed-write check
@@ -168,6 +170,7 @@ kubectl apply -f config/samples/sql_v1alpha1_sqlserveravailabilitygroup_3sync.ya
 | `test-h-recreate-ag.sh` | Delete and recreate the AG resource over its volumes |
 | `test-i-add-replica.sh` | Add a replica, fail over to it and change its settings |
 | `test-j-interrupted-seed.sh` | Interrupt seeding; the operator must seed again |
+| `test-k-lost-secondary.sh` | Lose a secondary with `unavailableSecondaryPolicy: AllowWrites` |
 
 ### Helper scripts (called by test scripts)
 
