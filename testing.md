@@ -185,7 +185,7 @@ kubectl apply -f config/samples/sql_v1alpha1_sqlserveravailabilitygroup_3sync.ya
 |--------|-------------|
 | `phase1-deploy.sh` | Clean-slate: tear down existing AG, deploy operator + 3-sync CR |
 | `setup-db.sh` | Create test DB, add to AG, wait for synchronization |
-| `setup-tpcc.sh` | Restore TPCC-5G from Azure Blob Storage, add to AG, wait for synchronization |
+| `setup-tpcc.sh` | Restore TPCC-5G from Azure Blob Storage, add to AG, wait for synchronization. Reads `SAS_TOKEN` from `testing/.env`, which git ignores |
 | `wait-ag-init.sh` | Block until `initializationComplete=true` |
 
 ### Diagnostic scripts
