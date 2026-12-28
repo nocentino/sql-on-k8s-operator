@@ -36,8 +36,12 @@ import (
 // With CLUSTER_TYPE = EXTERNAL the operator acts as the external cluster manager.
 // sp_set_session_context authorizes the DDL (without it SQL Server returns Msg 47104).
 // ALTER AVAILABILITY GROUP ... FAILOVER is the correct planned-failover command for
-// EXTERNAL mode; it requires the target to be SYNCHRONIZED and causes zero data loss.
-func failoverToReplica(targetPod, _ string) error {
+// EXTERNAL mode; it requires the target to be SYNCHRONIZED. The old primary is taken offline
+// first, otherwise it keeps confirming writes that the new primary never receives.
+func failoverToReplica(targetPod, oldPrimary string) error {
+	if out, err := execSQL(oldPrimary, "ALTER AVAILABILITY GROUP AG1 OFFLINE;"); err != nil {
+		return fmt.Errorf("taking %s offline: %w — sqlcmd output: %s", oldPrimary, err, out)
+	}
 	sql := "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';" +
 		" ALTER AVAILABILITY GROUP AG1 FAILOVER;"
 	out, err := execSQL(targetPod, sql)
@@ -239,7 +243,7 @@ WHERE ag.name = 'AG1' AND rs.is_local = 1`)
 			}, 3*time.Minute, 5*time.Second).Should(Succeed())
 
 			By("initiating planned failover to mssql-ag-1")
-			err := failoverToReplica("mssql-ag-1", "")
+			err := failoverToReplica("mssql-ag-1", primaryPod)
 			Expect(err).NotTo(HaveOccurred())
 
 			By("waiting for mssql-ag-1 to become PRIMARY")

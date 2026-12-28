@@ -203,12 +203,16 @@ func captureArtifacts(testName string) {
 	if !CurrentSpecReport().Failed() {
 		return
 	}
+	saveArtifacts(testName)
+}
+
+func saveArtifacts(testName string) {
 	dir := filepath.Join(artifactDir, strings.ReplaceAll(testName, " ", "_"))
 	_ = os.MkdirAll(dir, 0o755)
 
 	// Operator logs
 	if out, err := exec.Command("kubectl", "logs", "-n", operatorNamespace,
-		"deployment/sql-on-k8s-operator-controller-manager").CombinedOutput(); err == nil {
+		"-l", "control-plane=controller-manager", "--prefix", "--tail=-1").CombinedOutput(); err == nil {
 		_ = os.WriteFile(filepath.Join(dir, "operator.log"), out, 0o644)
 	}
 	// AG pod logs

@@ -39,6 +39,7 @@ var (
 	managerImage = "sql-on-k8s-operator:latest"
 	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
 	shouldCleanupCertManager = false
+	setupComplete            = false
 )
 
 // TestE2E runs the e2e test suite to validate the solution in a running cluster.
@@ -75,9 +76,13 @@ var _ = BeforeSuite(func() {
 	setupCertManager()
 	deployOperator(managerImage)
 	setupAG()
+	setupComplete = true
 })
 
 var _ = AfterSuite(func() {
+	if !setupComplete {
+		saveArtifacts("Suite setup")
+	}
 	teardownAG()
 	teardownOperator()
 	teardownCertManager()
