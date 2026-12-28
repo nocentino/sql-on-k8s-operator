@@ -476,6 +476,8 @@ func (e *Executor) WriteFileToPod(ctx context.Context, namespace, podName, conta
 // Note: synchronization_state_desc (SYNCHRONIZED/SYNCHRONIZING) is a database-level column
 // found only in sys.dm_hadr_database_replica_states, not in the replica-level DMV.
 func (e *Executor) GetAGSyncState(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, stateQueryTimeout)
+	defer cancel()
 	query := fmt.Sprintf(`
 SET NOCOUNT ON;
 SELECT rs.synchronization_health_desc

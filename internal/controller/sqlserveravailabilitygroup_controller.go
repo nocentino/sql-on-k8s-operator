@@ -224,7 +224,7 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 	}
 
 	// 6b. Enforce REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT when configured.
-	if err := r.reconcileRequiredSyncSecondaries(ctx, ag); err != nil {
+	if err := r.reconcileRequiredSyncSecondaries(ctx, ag, observations); err != nil {
 		log.Info("Could not reconcile requiredSynchronizedSecondariesToCommit; will retry next cycle", "err", err)
 	}
 
@@ -232,7 +232,7 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 	// reconcileFailover checks whether the primary pod is NotReady and, if it has
 	// been NotReady for longer than the configured threshold, promotes the best
 	// synchronous secondary. It returns a non-zero RequeueAfter while it is waiting.
-	if result, err := r.reconcileFailover(ctx, ag); err != nil {
+	if result, err := r.reconcileFailover(ctx, ag, observations); err != nil {
 		return ctrl.Result{}, err
 	} else if result.RequeueAfter > 0 {
 		return result, nil
@@ -297,9 +297,16 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 	if hadResolving || hadNotSynchronizing || rolloutPending {
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
-	// Requeue periodically to keep status fresh; failover detection is event-driven
-	// via pod readiness watches (see SetupWithManager).
-	return ctrl.Result{RequeueAfter: 60 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: healthyPoll(ag)}, nil
+}
+
+// healthyPoll is short with automatic failover: a crash is noticed through pod readiness watches
+// (see SetupWithManager), but a frozen primary stays Ready for another 30 to 45 s.
+func healthyPoll(ag *sqlv1alpha1.SQLServerAvailabilityGroup) time.Duration {
+	if af := ag.Spec.AutomaticFailover; af != nil && af.Enabled {
+		return 15 * time.Second
+	}
+	return 60 * time.Second
 }
 
 func (r *SQLServerAvailabilityGroupReconciler) reconcileTopology(
@@ -1330,6 +1337,34 @@ func setPrimary(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) {
 // primaryDownPoll is how often a failed primary is checked for having restarted.
 const primaryDownPoll = 2 * time.Second
 
+var errPrimaryUnreachable = fmt.Errorf("the primary did not answer")
+
+// primaryStoppedAnswering decides whether a primary that is K8s-Ready but does not answer counts as failed:
+// at once if the secondaries lost it too, otherwise after several attempts.
+func (r *SQLServerAvailabilityGroupReconciler) primaryStoppedAnswering(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation,
+) bool {
+	failures, unhealthy := evaluatePrimaryDiagsResult(ag.Status.PrimaryDiagsFailures, sqlutil.ServerDiagnostics{}, errPrimaryUnreachable, "")
+	r.recordPrimaryDiagsFailures(ctx, ag, failures)
+	lost := primaryLost(observations, ag.Status.PrimaryReplica)
+	logf.FromContext(ctx).Info("Primary is K8s-Ready but does not answer",
+		"pod", ag.Status.PrimaryReplica, "consecutiveFailures", failures, "secondariesDisconnected", lost)
+	return unhealthy || lost
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) recordPrimaryDiagsFailures(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, count int32,
+) {
+	if count == ag.Status.PrimaryDiagsFailures {
+		return
+	}
+	patch := client.MergeFrom(ag.DeepCopy())
+	ag.Status.PrimaryDiagsFailures = count
+	if err := r.Status().Patch(ctx, ag, patch); err != nil {
+		logf.FromContext(ctx).Info("Could not persist PrimaryDiagsFailures counter", "err", err)
+	}
+}
+
 // startupGrace covers the readiness probe's initial delay and a few attempts.
 const startupGrace = 90 * time.Second
 
@@ -1991,6 +2026,8 @@ const (
 	reattachTimeout = 40 * time.Second
 	// reconnectAfter exceeds the few seconds a healthy connection needs, but not SQL Server's 10 s connection timeout.
 	reconnectAfter = 8 * time.Second
+	// reattachPoll keeps a frozen former primary from slowing down the others.
+	reattachPoll = 2 * time.Second
 )
 
 // followsPrimary reports whether a secondary is synchronized with the current primary.
@@ -2008,12 +2045,14 @@ func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
 	ctx, cancel := context.WithTimeout(ctx, reattachTimeout)
 	defer cancel()
 	start := time.Now()
-	lastReconnect := start
+	firstTry := map[string]time.Time{}
 	next := map[string]time.Time{}
 	gap := map[string]time.Duration{}
 	asked := map[string]bool{}
 	for ctx.Err() == nil {
-		observations := observeReplicas(ctx, ag, exec, saPassword)
+		pollCtx, stop := context.WithTimeout(ctx, reattachPoll)
+		observations := observeReplicas(pollCtx, ag, exec, saPassword)
+		stop()
 		var disconnected []string
 		for i, o := range observations {
 			if o.Pod == ag.Status.PrimaryReplica || !o.Reachable {
@@ -2024,14 +2063,14 @@ func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
 				log.Info("A secondary follows the new primary", "pod", o.Pod, "after", time.Since(start).Round(100*time.Millisecond).String())
 				return
 			}
-			if !o.Connected {
+			if tried, ok := firstTry[o.Pod]; ok && !o.Connected && time.Since(tried) >= reconnectAfter {
 				disconnected = append(disconnected, o.Pod)
 			}
 		}
-		if len(disconnected) > 0 && time.Since(lastReconnect) >= reconnectAfter {
+		if len(disconnected) > 0 {
 			log.Info("No secondary follows the new primary; restarting the endpoints", "primary", ag.Status.PrimaryReplica, "disconnected", disconnected)
 			restartEndpoints(ctx, ag, exec, saPassword, append(disconnected, ag.Status.PrimaryReplica))
-			lastReconnect = time.Now()
+			clear(firstTry)
 			clear(next)
 			clear(gap)
 		}
@@ -2042,6 +2081,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
 			}
 			_, err := exec.ExecSQL(ctx, ag.Namespace, o.Pod, containerName, saPassword, sqlutil.SetRoleToSecondarySQL(ag.Spec.AGName))
 			log.Info("Asked a replica to follow the new primary", "pod", o.Pod, "role", o.Role, "connected", o.Connected, "accepted", err == nil)
+			if _, ok := firstTry[o.Pod]; !ok {
+				firstTry[o.Pod] = time.Now()
+			}
 			gap[o.Pod] = max(2*gap[o.Pod], 2*time.Second)
 			next[o.Pod] = time.Now().Add(gap[o.Pod])
 			if err == nil {
@@ -2572,14 +2614,7 @@ func (r *SQLServerAvailabilityGroupReconciler) primaryDiagsUnhealthy(
 
 	newCount, unhealthy := evaluatePrimaryDiagsResult(ag.Status.PrimaryDiagsFailures, diag, probeErr, threshold)
 
-	// Persist the counter transition if it changed.
-	if newCount != ag.Status.PrimaryDiagsFailures {
-		patch := client.MergeFrom(ag.DeepCopy())
-		ag.Status.PrimaryDiagsFailures = newCount
-		if patchErr := r.Status().Patch(ctx, ag, patch); patchErr != nil {
-			log.Info("Could not persist PrimaryDiagsFailures counter", "err", patchErr)
-		}
-	}
+	r.recordPrimaryDiagsFailures(ctx, ag, newCount)
 
 	switch {
 	case probeErr != nil && unhealthy:
@@ -2612,10 +2647,12 @@ func (r *SQLServerAvailabilityGroupReconciler) primaryDiagsUnhealthy(
 // A nil spec value means "unmanaged" — the operator leaves whatever SQL Server has.
 // Runs only after bootstrap so seeding is never blocked, and only against a pod that
 // is actually PRIMARY (ALTER AG SET is a primary-only DDL).
-func (r *SQLServerAvailabilityGroupReconciler) reconcileRequiredSyncSecondaries(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
+func (r *SQLServerAvailabilityGroupReconciler) reconcileRequiredSyncSecondaries(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation,
+) error {
 	log := logf.FromContext(ctx)
 	want := ag.Spec.RequiredSynchronizedSecondariesToCommit
-	if want == nil || !ag.Status.InitializationComplete || ag.Status.PrimaryReplica == "" {
+	if want == nil || !ag.Status.InitializationComplete || !isReachable(observations, ag.Status.PrimaryReplica) {
 		return nil
 	}
 	saPassword, err := r.getSAPassword(ctx, ag)
@@ -2672,7 +2709,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileRequiredSyncSecondaries(
 //  4. NotReady for >= threshold      → select best synchronous target, issue FAILOVER,
 //     update status.PrimaryReplica and clear PrimaryNotReadySince.
 //     If target returns 41142 (not synchronized), log and retry next reconcile.
-func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) (ctrl.Result, error) {
+func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, latest []replicaObservation,
+) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
 	af := ag.Spec.AutomaticFailover
@@ -2690,10 +2729,17 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		return ctrl.Result{}, podGetErr
 	}
 	podReady := podGetErr == nil && isPodReady(primaryPod)
+	answers := isReachable(latest, primaryPodName)
 
 	patch := client.MergeFrom(ag.DeepCopy())
 
-	if podReady {
+	if podReady && !answers {
+		failed := r.primaryStoppedAnswering(ctx, ag, latest)
+		patch = client.MergeFrom(ag.DeepCopy())
+		if !failed {
+			return ctrl.Result{RequeueAfter: primaryDownPoll}, nil
+		}
+	} else if podReady {
 		// Supplementary SQL Server health check via sp_server_diagnostics.
 		// Catches internal failures (non-yielding schedulers, memory pressure, worker
 		// deadlocks) that don't immediately flip the pod to K8s-NotReady — matching
@@ -2735,7 +2781,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 	}
 	// After a restart it answers as RESOLVING long before it is Ready, so waiting for the threshold gains nothing.
 	// A stopping pod is left alone, because its preStop hook may be promoting a secondary right now.
-	if podGetErr == nil && !podReady && primaryPod.DeletionTimestamp.IsZero() {
+	if podGetErr == nil && !podReady && answers && primaryPod.DeletionTimestamp.IsZero() {
 		if result, hErr := r.failoverHeadlessAG(ctx, ag, primaryPodName, patch); hErr != nil || result != (ctrl.Result{}) {
 			return result, hErr
 		}
@@ -2760,6 +2806,13 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 			"pod", primaryPodName, "elapsed", elapsed.Round(time.Second), "remaining", remaining.Round(time.Second))
 		return ctrl.Result{RequeueAfter: min(remaining, primaryDownPoll)}, nil
 	}
+	return r.failoverAfterThreshold(ctx, ag, primaryPodName, patch, elapsed)
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) failoverAfterThreshold(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, primaryPodName string, patch client.Patch, elapsed time.Duration,
+) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
 
 	// Threshold exceeded — before issuing FAILOVER, verify that no other replica
 	// has already taken over (e.g. via preStop on the outgoing primary). preStop
@@ -2824,7 +2877,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		Reason:             "UnplannedFailover",
 		Message:            fmt.Sprintf("Automatic failover from %s to %s after primary was NotReady for %s", primaryPodName, targetPod, elapsed.Round(time.Second)),
 		ObservedGeneration: ag.Generation,
-		LastTransitionTime: now,
+		LastTransitionTime: metav1.Now(),
 	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("could not update status after failover: %w", err)
 	}

@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
@@ -46,6 +47,28 @@ func observeReplicas(
 	}
 	wg.Wait()
 	return observations
+}
+
+func isReachable(observations []replicaObservation, pod string) bool {
+	return slices.ContainsFunc(observations, func(o replicaObservation) bool { return o.Pod == pod && o.Reachable })
+}
+
+// primaryLost reports that the primary answers neither the operator nor any secondary that can be asked.
+func primaryLost(observations []replicaObservation, primary string) bool {
+	if isReachable(observations, primary) {
+		return false
+	}
+	disconnected := false
+	for _, o := range observations {
+		if o.Pod == primary || !o.Reachable || o.Role != agRoleSecondary {
+			continue
+		}
+		if o.Connected {
+			return false
+		}
+		disconnected = true
+	}
+	return disconnected
 }
 
 // resolvePrimary picks the PRIMARY with the highest sequence number, which every failover advances.

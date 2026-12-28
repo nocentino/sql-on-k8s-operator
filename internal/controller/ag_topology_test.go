@@ -79,6 +79,25 @@ func TestHasHiddenPrimary(t *testing.T) {
 	}
 }
 
+func TestPrimaryLost(t *testing.T) {
+	frozen := replicaObservation{Pod: "ag-0"}
+	connected := observed("ag-1", agRoleSecondary, 1, true, true)
+	disconnected := observed("ag-2", agRoleSecondary, 1, true, false)
+	for name, tc := range map[string]struct {
+		observations []replicaObservation
+		want         bool
+	}{
+		"no answer and every secondary lost it": {[]replicaObservation{frozen, disconnected}, true},
+		"a secondary is still connected":        {[]replicaObservation{frozen, connected, disconnected}, false},
+		"primary answers":                       {[]replicaObservation{observed("ag-0", agRolePrimary, 1, true, true), disconnected}, false},
+		"nobody answers":                        {[]replicaObservation{frozen, {Pod: "ag-1"}, {Pod: "ag-2"}}, false},
+	} {
+		if got := primaryLost(tc.observations, "ag-0"); got != tc.want {
+			t.Errorf("%s: primaryLost() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 func TestChooseHeadlessTarget(t *testing.T) {
 	syncAuto := sqlv1alpha1.AGReplicaSpec{
 		AvailabilityMode: sqlv1alpha1.SynchronousCommit, FailoverMode: sqlv1alpha1.FailoverModeAutomatic}
