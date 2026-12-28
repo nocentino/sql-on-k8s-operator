@@ -141,7 +141,8 @@ write_check_report() {
     # The confirmed list is read before the table, so a write in between cannot look lost.
     now=$(kubectl exec write-check -- date +%s.%N)
     kubectl exec write-check -- cat /tmp/acked > "$base.acked"
-    sql "$primary" "SELECT id FROM [$DB].dbo.write_check;" | grep -E '^[0-9]+$' | LC_ALL=C sort > "$base.found"
+    # READPAST: a stalled insert holds its lock, and it was not confirmed anyway.
+    sql "$primary" "SELECT id FROM [$DB].dbo.write_check WITH (READPAST);" | grep -E '^[0-9]+$' | LC_ALL=C sort > "$base.found"
     awk '{print $2}' "$base.acked" | LC_ALL=C sort > "$base.ids"
     ACKED=$(wc -l < "$base.ids" | tr -d ' ')
     MISSING=$(LC_ALL=C comm -23 "$base.ids" "$base.found" | wc -l | tr -d ' ')
