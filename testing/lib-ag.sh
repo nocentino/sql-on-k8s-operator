@@ -73,8 +73,12 @@ wait_healthy() {
 }
 
 planned_failover() {
-    local target=$1 start=$SECONDS
-    sql "$target" "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes'; ALTER AVAILABILITY GROUP [$(spec agName)] FAILOVER;" | tee -a "$REPORT"
+    local target=$1 start=$SECONDS old ag_name
+    old=$(get_primary) || return 1
+    ag_name=$(spec agName)
+    # Otherwise the old primary keeps confirming writes that the new one never receives.
+    sql "$old" "ALTER AVAILABILITY GROUP [$ag_name] OFFLINE;" | tee -a "$REPORT"
+    sql "$target" "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes'; ALTER AVAILABILITY GROUP [$ag_name] FAILOVER;" | tee -a "$REPORT"
     while [ $((SECONDS - start)) -lt 120 ]; do
         [ "$(get_primary)" = "$target" ] && return 0
         sleep 2

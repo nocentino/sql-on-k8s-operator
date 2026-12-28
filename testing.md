@@ -77,7 +77,7 @@ All three test plans exercise scenarios A, B, C and E. Scenario D has no load ve
 
 | Scenario | Script (stub) | Script (load) | What it tests |
 |----------|--------------|---------------|---------------|
-| **Test A — Planned rotation** | `test-a-planned-stub.sh` | `test-a-load.sh` | Coordinated failover: 0→1→2→0. Each hop runs `ALTER AG FAILOVER` directly in SQL Server with the external cluster session context, and the operator has to follow. |
+| **Test A — Planned rotation** | `test-a-planned-stub.sh` | `test-a-load.sh` | Coordinated failover: 0→1→2→0. Each hop takes the AG offline on the old primary and runs `ALTER AG FAILOVER` on the new one directly in SQL Server, and the operator has to follow. |
 | **Test B — Unplanned failover** | `test-b-unplanned-stub.sh` | `test-b-load.sh` | Force-delete the primary pod 3 times. The operator detects the failure, promotes a sync secondary, and recovers the restarted replica via bilateral HADR endpoint restart. |
 | **Test C — PreStop hook** | `test-c-prestop-stub.sh` | `test-c-load.sh` | Graceful delete (30-second grace period) 3 times. The preStop lifecycle hook takes the AG offline on the old primary, runs `ALTER AG FAILOVER` on a synchronized secondary and then shuts SQL Server down, so the operator never triggers unplanned failover. |
 | **Test D — Slow failover** | `test-d-slow-failover.sh` | — | Cordon the node, then force-delete the primary. Its replacement stays Pending, so the operator promotes a secondary only after `failoverThresholdSeconds`. |

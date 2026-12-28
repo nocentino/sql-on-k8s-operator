@@ -304,17 +304,30 @@ ALTER AVAILABILITY GROUP [AG1] FAILOVER;
 
 This mirrors the promote action in Microsoft's [mssql-server-ha](https://github.com/microsoft/mssql-server-ha) ag-helper. SQL Server verifies from its local copy of the AG configuration that the target replica had received every committed transaction. If not, it rejects the command with **error 41142** and the operator retries on the next reconcile. `FORCE_FAILOVER_ALLOW_DATA_LOSS` is never used.
 
+**To move the primary yourself, delete the primary pod** (`kubectl delete pod <primary>`). The preStop hook then fails over safely.
+
+If you fail over in SQL Server instead, take the old primary offline first. SQL Server does not stop it by itself: until the operator notices, up to 60 s later, it keeps confirming writes that the new primary never receives, and those writes are lost.
+
+```sql
+-- 1. On the old primary
+ALTER AVAILABILITY GROUP [AG1] OFFLINE;
+
+-- 2. On a SYNCHRONIZED secondary
+EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
+ALTER AVAILABILITY GROUP [AG1] FAILOVER;
+```
+
 ### Typical planned failover timeline
 
 | Time | Event |
 |---|---|
-| T+0 s | `ALTER AVAILABILITY GROUP FAILOVER` issued on a SYNCHRONIZED secondary |
-| T+~1 s | Target secondary atomically becomes PRIMARY; old primary demotes to SECONDARY in-place |
+| T+0 s | The AG is taken offline on the old primary, then `ALTER AVAILABILITY GROUP FAILOVER` is issued on a SYNCHRONIZED secondary |
+| T+~1 s | Target secondary becomes PRIMARY |
 | T+~2 s | Operator detects role change; updates `status.primaryReplica`; listener Service re-points via `ag-role=primary` label |
 | T+~10 s | Demoted replica re-establishes database mirroring session with the new primary |
 | T+~60 s | All replicas HEALTHY + SYNCHRONIZED |
 
-No pod is killed — the old primary stays running and transitions to SECONDARY. Recovery time is dominated by the demoted replica re-synchronizing its databases with the new primary.
+During a rollout or a pod deletion the old primary's pod is then restarted. Recovery time is dominated by the demoted replica re-synchronizing its databases with the new primary.
 
 ### Typical unplanned failover timeline
 
