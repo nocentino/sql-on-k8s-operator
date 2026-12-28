@@ -176,6 +176,12 @@ func switchover(
 	}
 	if err == nil || !requireFence {
 		if _, err = exec.ExecSQL(ctx, ag.Namespace, target, containerName, saPassword, sqlutil.FailoverSQL(ag.Spec.AGName)); err == nil {
+			// The new primary can hold every commit until this replica is a secondary again.
+			joinCtx, cancelJoin := context.WithTimeout(ctx, fenceTimeout)
+			defer cancelJoin()
+			if _, joinErr := exec.ExecSQL(joinCtx, ag.Namespace, from, containerName, saPassword, sqlutil.SetRoleToSecondarySQL(ag.Spec.AGName)); joinErr != nil {
+				log.Info("Could not make the old primary a secondary yet; will retry", "pod", from, "err", joinErr)
+			}
 			return nil
 		}
 	}

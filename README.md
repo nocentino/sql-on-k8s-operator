@@ -315,6 +315,9 @@ ALTER AVAILABILITY GROUP [AG1] OFFLINE;
 -- 2. On a SYNCHRONIZED secondary
 EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
 ALTER AVAILABILITY GROUP [AG1] FAILOVER;
+
+-- 3. On the old primary, so that the new one does not wait for it
+ALTER AVAILABILITY GROUP [AG1] SET (ROLE = SECONDARY);
 ```
 
 ### Typical planned failover timeline
