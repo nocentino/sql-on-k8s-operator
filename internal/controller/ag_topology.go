@@ -84,7 +84,8 @@ func chooseHeadlessTarget(
 	allReachable := true
 	for _, o := range observations {
 		newest = max(newest, o.Sequence)
-		allReachable = allReachable && o.Reachable
+		// A degraded replica is never promoted, so it cannot have replaced the former primary.
+		allReachable = allReachable && (o.Reachable || isDegraded(ag, o.Pod))
 	}
 	formerIsSafe := false
 	for i, o := range observations {
@@ -95,7 +96,7 @@ func chooseHeadlessTarget(
 			formerIsSafe = true
 			continue
 		}
-		spec := ag.Spec.Replicas[i]
+		spec := effectiveReplica(ag, i)
 		if spec.AvailabilityMode == sqlv1alpha1.SynchronousCommit && spec.FailoverMode == sqlv1alpha1.FailoverModeAutomatic {
 			return o.Pod
 		}

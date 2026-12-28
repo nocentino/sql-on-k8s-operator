@@ -619,6 +619,20 @@ spec:
                       type: string
                   type: object
                 type: array
+              unavailableSecondaryPolicy:
+                description: |-
+                  UnavailableSecondaryPolicy decides what happens to writes while a synchronous secondary
+                  is unavailable. BlockWrites (default) leaves the replica synchronous, so the primary can
+                  stop confirming writes until it returns, most often in a 2-replica AG.
+
+                  AllowWrites makes the replica asynchronous after 30 seconds, unless fewer than
+                  RequiredSynchronizedSecondariesToCommit others are connected, and synchronous again once it
+                  has caught up. Until then it is never promoted: if the primary is lost for good in that
+                  time, the writes confirmed since then are lost with it. Requires ClusterType EXTERNAL.
+                enum:
+                - BlockWrites
+                - AllowWrites
+                type: string
             required:
             - agName
             - image
@@ -634,6 +648,10 @@ spec:
                 EXTERNAL'
               rule: '!self.replicas.exists(r, r.failoverMode == ''Automatic'') ||
                 self.clusterType == ''EXTERNAL'''
+            - message: 'unavailableSecondaryPolicy AllowWrites requires clusterType:
+                EXTERNAL'
+              rule: '!has(self.unavailableSecondaryPolicy) || self.unavailableSecondaryPolicy
+                != ''AllowWrites'' || self.clusterType == ''EXTERNAL'''
           status:
             description: SQLServerAvailabilityGroupStatus defines the observed state
               of the AG.
@@ -707,6 +725,13 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              degradedReplicas:
+                description: |-
+                  DegradedReplicas are synchronous replicas that are asynchronous for now because they were
+                  unavailable. They are not promoted until they have caught up.
+                items:
+                  type: string
+                type: array
               initializationComplete:
                 description: InitializationComplete indicates whether the AG T-SQL
                   bootstrap has completed.

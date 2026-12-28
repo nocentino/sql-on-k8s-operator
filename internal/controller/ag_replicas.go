@@ -64,7 +64,7 @@ func agEndpointPort(ag *sqlv1alpha1.SQLServerAvailabilityGroup) int32 {
 }
 
 func agReplicaInput(ag *sqlv1alpha1.SQLServerAvailabilityGroup, i int) sqlutil.AGReplicaInput {
-	pod, spec := podNameForReplica(ag, i), ag.Spec.Replicas[i]
+	pod, spec := podNameForReplica(ag, i), effectiveReplica(ag, i)
 	return sqlutil.AGReplicaInput{
 		PodName:           pod,
 		EndpointFQDN:      fmt.Sprintf("%s.%s-headless.%s.svc.cluster.local", pod, ag.Name, ag.Namespace),
@@ -153,14 +153,15 @@ func planReplicas(ag *sqlv1alpha1.SQLServerAvailabilityGroup, current map[string
 }
 
 // reconcileReplicas applies spec.replicas to a running AG: it adds new replicas and updates changed settings.
+// waiting reports that a secondary is unavailable or has yet to catch up.
 func (r *SQLServerAvailabilityGroupReconciler) reconcileReplicas(
 	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor,
 	saPassword string, observations []replicaObservation,
-) error {
+) (waiting bool, err error) {
 	log := logf.FromContext(ctx)
 	primary, _ := resolvePrimary(observations)
 	if primary == "" {
-		return nil
+		return false, nil
 	}
 	onPrimary := func(query string) error {
 		_, err := exec.ExecSQL(ctx, ag.Namespace, primary, containerName, saPassword, query)
@@ -168,12 +169,15 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileReplicas(
 	}
 	current, err := exec.GetReplicaConfig(ctx, ag.Namespace, primary, containerName, saPassword, ag.Spec.AGName)
 	if err != nil {
-		return fmt.Errorf("could not read replica settings: %w", err)
+		return false, fmt.Errorf("could not read replica settings: %w", err)
+	}
+	if waiting, err = r.reconcileDegraded(ctx, ag, current, observations, primary); err != nil {
+		return waiting, err
 	}
 	plan := planReplicas(ag, current)
 	for _, query := range plan.Modify {
 		if err := onPrimary(query); err != nil {
-			return fmt.Errorf("could not update replica settings: %w", err)
+			return waiting, fmt.Errorf("could not update replica settings: %w", err)
 		}
 		log.Info("Updated AG replica settings", "ag", ag.Spec.AGName, "statement", query)
 	}
@@ -182,18 +186,18 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileReplicas(
 		for _, o := range observations {
 			if !o.Reachable {
 				log.Info("Waiting for every replica before adding new ones", "pod", o.Pod)
-				return nil
+				return waiting, nil
 			}
 		}
 		if err := r.ensureEndpointTrust(ctx, ag, exec, saPassword); err != nil {
-			return err
+			return waiting, err
 		}
 	}
 	clusterType := effectiveClusterType(ag.Spec.ClusterType)
 	for _, i := range plan.Add {
 		input := agReplicaInput(ag, i)
 		if err := onPrimary(sqlutil.AddReplicaSQL(ag.Spec.AGName, input, agEndpointPort(ag), clusterType)); err != nil {
-			return fmt.Errorf("could not add replica %s: %w", input.PodName, err)
+			return waiting, fmt.Errorf("could not add replica %s: %w", input.PodName, err)
 		}
 		log.Info("Added replica to the AG", "ag", ag.Spec.AGName, "pod", input.PodName)
 	}
@@ -208,10 +212,10 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileReplicas(
 		}
 		for _, query := range statements {
 			if _, err := exec.ExecSQL(ctx, ag.Namespace, o.Pod, containerName, saPassword, query); err != nil {
-				return fmt.Errorf("could not join %s to the AG: %w", o.Pod, err)
+				return waiting, fmt.Errorf("could not join %s to the AG: %w", o.Pod, err)
 			}
 		}
 		log.Info("Joined replica to the AG", "ag", ag.Spec.AGName, "pod", o.Pod)
 	}
-	return nil
+	return waiting, nil
 }

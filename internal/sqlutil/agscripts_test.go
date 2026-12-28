@@ -21,6 +21,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSanitizeIdentifier(t *testing.T) {
@@ -160,14 +161,23 @@ func TestParseServerDiagnostics(t *testing.T) {
 }
 
 func TestParseInterruptedSeed(t *testing.T) {
-	if db, err := parseInterruptedSeed("\n---\nINTERRUPTED|testdb\n"); db != "testdb" || err != nil {
-		t.Errorf("interrupted seed = %q, %v", db, err)
+	if db, age, err := parseInterruptedSeed("\n---\nINTERRUPTED|my|db|90\n"); db != "my|db" || age != 90*time.Second || err != nil {
+		t.Errorf("interrupted seed = %q, %v, %v", db, age, err)
 	}
-	if db, err := parseInterruptedSeed("\n---\nINTERRUPTED|\n"); db != "" || err != nil {
+	if db, _, err := parseInterruptedSeed("\n---\nINTERRUPTED||0\n"); db != "" || err != nil {
 		t.Errorf("no interrupted seed = %q, %v", db, err)
 	}
-	if _, err := parseInterruptedSeed(""); err == nil {
+	if _, _, err := parseInterruptedSeed(""); err == nil {
 		t.Error("missing output must be an error")
+	}
+}
+
+func TestDropInterruptedSeedSQLIsGuarded(t *testing.T) {
+	got := DropInterruptedSeedSQL("it's]db")
+	for _, want := range []string{"N'it''s]db'", "'RESTORING' AND replica_id IS NULL", "DROP DATABASE [it's]]db]"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
 	}
 }
 
@@ -184,8 +194,8 @@ func TestParseRevertProgress(t *testing.T) {
 }
 
 func TestParseReplicaConfig(t *testing.T) {
-	got, err := parseReplicaConfig("\n------\nCONFIG|ag-0|SYNCHRONOUS_COMMIT|ALL\nCONFIG|ag-1|ASYNCHRONOUS_COMMIT|NO\n")
-	if err != nil || len(got) != 2 || got["ag-1"] != (ReplicaConfig{"ASYNCHRONOUS_COMMIT", "NO"}) {
+	got, err := parseReplicaConfig("\n------\nCONFIG|ag-0|SYNCHRONOUS_COMMIT|ALL|CONNECTED\nCONFIG|ag-1|ASYNCHRONOUS_COMMIT|NO|DISCONNECTED\n")
+	if err != nil || len(got) != 2 || !got["ag-0"].Connected || got["ag-1"] != (ReplicaConfig{"ASYNCHRONOUS_COMMIT", "NO", false}) {
 		t.Errorf("parseReplicaConfig() = %+v, %v", got, err)
 	}
 	if _, err := parseReplicaConfig("\n------\n"); err == nil {

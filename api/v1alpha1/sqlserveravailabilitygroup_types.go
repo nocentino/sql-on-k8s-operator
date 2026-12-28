@@ -53,6 +53,15 @@ const (
 	AGClusterTypeExternal AGClusterType = "EXTERNAL"
 )
 
+// UnavailableSecondaryPolicy decides what happens to writes while a synchronous secondary is unavailable.
+// +kubebuilder:validation:Enum=BlockWrites;AllowWrites
+type UnavailableSecondaryPolicy string
+
+const (
+	BlockWrites UnavailableSecondaryPolicy = "BlockWrites"
+	AllowWrites UnavailableSecondaryPolicy = "AllowWrites"
+)
+
 // AutomaticFailoverSpec configures the operator's automatic unplanned-failover behaviour.
 // Only meaningful when ClusterType is EXTERNAL.
 type AutomaticFailoverSpec struct {
@@ -136,6 +145,7 @@ type ListenerSpec struct {
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.automaticFailover) || !self.automaticFailover.enabled || self.clusterType == 'EXTERNAL'",message="automaticFailover requires clusterType: EXTERNAL"
 // +kubebuilder:validation:XValidation:rule="!self.replicas.exists(r, r.failoverMode == 'Automatic') || self.clusterType == 'EXTERNAL'",message="failoverMode Automatic on any replica requires clusterType: EXTERNAL"
+// +kubebuilder:validation:XValidation:rule="!has(self.unavailableSecondaryPolicy) || self.unavailableSecondaryPolicy != 'AllowWrites' || self.clusterType == 'EXTERNAL'",message="unavailableSecondaryPolicy AllowWrites requires clusterType: EXTERNAL"
 type SQLServerAvailabilityGroupSpec struct {
 	// AGName is the name of the SQL Server Availability Group (T-SQL).
 	// Must start with a letter or underscore and contain only letters, digits, and underscores.
@@ -214,6 +224,17 @@ type SQLServerAvailabilityGroupSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	RequiredSynchronizedSecondariesToCommit *int32 `json:"requiredSynchronizedSecondariesToCommit,omitempty"`
+
+	// UnavailableSecondaryPolicy decides what happens to writes while a synchronous secondary
+	// is unavailable. BlockWrites (default) leaves the replica synchronous, so the primary can
+	// stop confirming writes until it returns, most often in a 2-replica AG.
+	//
+	// AllowWrites makes the replica asynchronous after 30 seconds, unless fewer than
+	// RequiredSynchronizedSecondariesToCommit others are connected, and synchronous again once it
+	// has caught up. Until then it is never promoted: if the primary is lost for good in that
+	// time, the writes confirmed since then are lost with it. Requires ClusterType EXTERNAL.
+	// +optional
+	UnavailableSecondaryPolicy UnavailableSecondaryPolicy `json:"unavailableSecondaryPolicy,omitempty"`
 
 	// Listener configures the read-write AG listener Service.
 	// The service selector is automatically updated to point only at the current primary replica.
@@ -330,6 +351,11 @@ type SQLServerAvailabilityGroupStatus struct {
 	// Populated only when spec.requiredSynchronizedSecondariesToCommit is set.
 	// +optional
 	RequiredSynchronizedSecondariesToCommit *int32 `json:"requiredSynchronizedSecondariesToCommit,omitempty"`
+
+	// DegradedReplicas are synchronous replicas that are asynchronous for now because they were
+	// unavailable. They are not promoted until they have caught up.
+	// +optional
+	DegradedReplicas []string `json:"degradedReplicas,omitempty"`
 
 	// Conditions represent the current state of the AG.
 	// +listType=map

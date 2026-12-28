@@ -319,10 +319,11 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileTopology(
 		return acted, pending, err
 	}
 	// Also while a rollout is pending: it may be waiting for a replica that has yet to join.
-	if err := r.reconcileReplicas(ctx, ag, exec, saPassword, observations); err != nil {
+	waiting, err := r.reconcileReplicas(ctx, ag, exec, saPassword, observations)
+	if err != nil {
 		logf.FromContext(ctx).Error(err, "Could not apply spec.replicas; will retry")
 	}
-	return false, pending, nil
+	return false, pending || waiting, nil
 }
 
 // reconcileAGConfigMap ensures an mssql.conf ConfigMap with hadr.hadrenabled=1 exists.
@@ -1418,7 +1419,7 @@ func (r *SQLServerAvailabilityGroupReconciler) selectFailoverTarget(ctx context.
 		if podName == ag.Status.PrimaryReplica {
 			continue
 		}
-		if rep.AvailabilityMode != sqlv1alpha1.SynchronousCommit {
+		if effectiveReplica(ag, i).AvailabilityMode != sqlv1alpha1.SynchronousCommit {
 			continue // never auto-failover to asynchronous replicas
 		}
 		if rep.FailoverMode != sqlv1alpha1.FailoverModeAutomatic {
@@ -1726,19 +1727,36 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 	return hadAny, nil
 }
 
-// seedInterruptedAfter leaves time for a finished seed to be joined to the AG.
-const seedInterruptedAfter = time.Minute
+const (
+	// seedInterruptedAfter leaves time for a finished seed to be joined to the AG.
+	seedInterruptedAfter = time.Minute
+	maxSeedRestarts      = 3
+)
 
 func seedInterruptedKey(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) string {
 	return ag.Namespace + "/" + ag.Name + "/" + podName + "/seedInterrupted"
 }
 
-// seedInterrupted reports whether the pod holds a partial copy that no seed is writing to. The primary may
-// still show that seed as running. Recovery means dropping the copy, so that is left to the user.
+func seedRestartsKey(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) string {
+	return ag.Namespace + "/" + ag.Name + "/" + podName + "/seedRestarts"
+}
+
+// copyCameFromSeed reports whether a seed started shortly before the copy appeared. Any other copy, such as
+// a backup the user restored to join it by hand, must not be dropped.
+func copyCameFromSeed(copyAge time.Duration, seedAges []time.Duration) bool {
+	return slices.ContainsFunc(seedAges, func(seedAge time.Duration) bool {
+		lead := seedAge - copyAge
+		return lead >= -5*time.Second && lead <= time.Minute
+	})
+}
+
+// seedInterrupted handles a partial copy that no seed is writing to and reports whether there is one.
+// The primary may still show that seed as running, but SQL Server never continues it.
 func (r *SQLServerAvailabilityGroupReconciler) seedInterrupted(
 	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword, podName string,
 ) bool {
-	database, err := exec.GetInterruptedSeed(ctx, ag.Namespace, podName, containerName, saPassword)
+	log := logf.FromContext(ctx)
+	database, copyAge, err := exec.GetInterruptedSeed(ctx, ag.Namespace, podName, containerName, saPassword)
 	if err != nil {
 		return false
 	}
@@ -1748,13 +1766,52 @@ func (r *SQLServerAvailabilityGroupReconciler) seedInterrupted(
 		return false
 	}
 	raw, _ := r.reseatFirstFailureTime.LoadOrStore(key, time.Now())
-	if first, ok := raw.(time.Time); ok && time.Since(first) >= seedInterruptedAfter {
-		logf.FromContext(ctx).Info("Seeding was interrupted; manual intervention required", "pod", podName, "database", database)
-		r.patchReplicaRecoveryFailed(ctx, ag, "SeedingInterrupted", fmt.Sprintf(
-			"Seeding of database %s to %s was interrupted; drop the incomplete copy on that replica and restart seeding, see README",
-			database, podName))
+	if first, ok := raw.(time.Time); !ok || time.Since(first) < seedInterruptedAfter {
+		return true
 	}
+
+	raw, _ = r.reseatFirstFailureTime.Load(seedRestartsKey(ag, podName))
+	restarts, _ := raw.(int)
+	seedAges, err := exec.GetSeedAges(ctx, ag.Namespace, ag.Status.PrimaryReplica, containerName, saPassword, podName, database)
+	if err != nil {
+		log.Info("Could not read the seeding history of the primary; will retry", "pod", podName, "err", err)
+		return true
+	}
+	if restarts < maxSeedRestarts && copyCameFromSeed(copyAge, seedAges) {
+		r.reseatFirstFailureTime.Store(seedRestartsKey(ag, podName), restarts+1)
+		r.reseatFirstFailureTime.Delete(key)
+		if err := restartSeed(ctx, ag, exec, saPassword, podName, database); err != nil {
+			log.Error(err, "Could not restart an interrupted seed", "pod", podName, "database", database)
+		} else {
+			log.Info("Dropped an incomplete copy and restarted seeding", "pod", podName, "database", database, "attempt", restarts+1)
+		}
+		return true
+	}
+
+	reason := "the operator cannot tell where the incomplete copy came from"
+	if restarts >= maxSeedRestarts {
+		reason = fmt.Sprintf("seeding failed again after %d restarts", restarts)
+	}
+	log.Info("Seeding was interrupted; manual intervention required", "pod", podName, "database", database, "reason", reason)
+	r.patchReplicaRecoveryFailed(ctx, ag, "SeedingInterrupted", fmt.Sprintf(
+		"Seeding of database %s to %s was interrupted and %s; drop the incomplete copy on that replica and restart seeding, see README",
+		database, podName, reason))
 	return true
+}
+
+func restartSeed(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword, podName, database string,
+) error {
+	if _, err := exec.ExecSQL(ctx, ag.Namespace, podName, containerName, saPassword, sqlutil.DropInterruptedSeedSQL(database)); err != nil {
+		return fmt.Errorf("could not drop the incomplete copy: %w", err)
+	}
+	for _, mode := range []string{"MANUAL", "AUTOMATIC"} {
+		query := sqlutil.SetSeedingModeSQL(ag.Spec.AGName, podName, mode)
+		if _, err := exec.ExecSQL(ctx, ag.Namespace, ag.Status.PrimaryReplica, containerName, saPassword, query); err != nil {
+			return fmt.Errorf("could not set seeding mode %s: %w", mode, err)
+		}
+	}
+	return nil
 }
 
 // isReverting reports whether the pod is undoing log the new primary never received. Dropping its
@@ -1890,6 +1947,7 @@ func (r *SQLServerAvailabilityGroupReconciler) clearRecoveredReplicas(
 		r.reseatFirstFailureTime.Delete(bilateralAttemptsKey(ag, s.Name))
 		r.reseatFirstFailureTime.Delete(lastReseatKey(ag, s.Name))
 		r.reseatFirstFailureTime.Delete(seedInterruptedKey(ag, s.Name))
+		r.reseatFirstFailureTime.Delete(seedRestartsKey(ag, s.Name))
 	}
 	return allHealthy
 }
@@ -1914,6 +1972,27 @@ func (r *SQLServerAvailabilityGroupReconciler) clearReplicaRecoveryFailed(
 
 // reseatCooldown exceeds the 60-75s SQL Server needs to resynchronize; each re-seat starts that over.
 const reseatCooldown = 90 * time.Second
+
+// reattachSecondaries makes the surviving secondaries follow a newly promoted primary at once. It can hold
+// commits until one of them is synchronized, and left alone they take much longer to reconnect.
+func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor,
+	saPassword, newPrimary string, observations []replicaObservation,
+) {
+	for _, o := range observations {
+		if !o.Reachable || o.Pod == newPrimary || o.Role != agRoleSecondary {
+			continue
+		}
+		reseatCtx, cancel := context.WithTimeout(ctx, fenceTimeout)
+		_, err := exec.ExecSQL(reseatCtx, ag.Namespace, o.Pod, containerName, saPassword, sqlutil.SetRoleToSecondarySQL(ag.Spec.AGName))
+		cancel()
+		if err != nil {
+			logf.FromContext(ctx).Info("Could not reattach a secondary to the new primary yet; will retry", "pod", o.Pod, "err", err)
+			continue
+		}
+		r.reseatFirstFailureTime.Store(lastReseatKey(ag, o.Pod), time.Now())
+	}
+}
 
 func lastReseatKey(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) string {
 	return ag.Namespace + "/" + ag.Name + "/" + podName + "/lastReseat"
@@ -2640,6 +2719,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		}
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
+	r.reattachSecondaries(ctx, ag, exec, saPassword, targetPod, observations)
 
 	setPrimary(ag, targetPod)
 	ag.Status.PrimaryNotReadySince = nil

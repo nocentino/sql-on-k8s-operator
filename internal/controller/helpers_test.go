@@ -312,6 +312,24 @@ func TestResolvingPods(t *testing.T) {
 	}
 }
 
+func TestCopyCameFromSeed(t *testing.T) {
+	copyAge := 10 * time.Minute
+	for name, tc := range map[string]struct {
+		seeds []time.Duration
+		want  bool
+	}{
+		"seed started just before the copy":            {[]time.Duration{copyAge + 2*time.Second}, true},
+		"an older seed started it, a newer one failed": {[]time.Duration{time.Minute, copyAge + time.Second}, true},
+		"seeds only after the copy existed":            {[]time.Duration{time.Minute, 9 * time.Minute}, false},
+		"seed long before the copy":                    {[]time.Duration{copyAge + time.Hour}, false},
+		"primary has no history":                       {nil, false},
+	} {
+		if got := copyCameFromSeed(copyAge, tc.seeds); got != tc.want {
+			t.Errorf("%s: copyCameFromSeed() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 func TestReseatDue(t *testing.T) {
 	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "ns"}}
 	r, now := &SQLServerAvailabilityGroupReconciler{}, time.Now()

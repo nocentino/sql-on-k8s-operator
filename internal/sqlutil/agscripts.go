@@ -315,6 +315,7 @@ type AGReplicaInput struct {
 type ReplicaConfig struct {
 	AvailabilityMode string
 	AllowConnections string
+	Connected        bool // as seen by the primary; not a setting
 }
 
 // Config returns the settings SQL Server should report for this replica.
@@ -333,8 +334,10 @@ func (r AGReplicaInput) Config() ReplicaConfig {
 func ReplicaConfigSQL(agName string) string {
 	return fmt.Sprintf(`SET NOCOUNT ON;
 SELECT 'CONFIG|' + ar.replica_server_name + '|' + ar.availability_mode_desc + '|' + ar.secondary_role_allow_connections_desc
+    + '|' + ISNULL(rs.connected_state_desc, '')
 FROM sys.availability_replicas ar
 JOIN sys.availability_groups ag ON ar.group_id = ag.group_id
+LEFT JOIN sys.dm_hadr_availability_replica_states rs ON rs.replica_id = ar.replica_id
 WHERE ag.name = '%s';`, escapeSQLString(agName))
 }
 
@@ -481,15 +484,46 @@ WHERE ag.name = '%s'
 		escapeSQLString(agName), escapeSQLString(secondaryReplicaName))
 }
 
-// InterruptedSeedSQL returns "INTERRUPTED|<database>" for a partial copy of an AG database that never
-// joined the AG while no seed is running on this replica, or "INTERRUPTED|" when there is none.
+// InterruptedSeedSQL returns "INTERRUPTED|<database>|<age in seconds>" for a partial copy of an AG database that
+// never joined the AG while no seed is running on this replica, or "INTERRUPTED||0" when there is none.
 func InterruptedSeedSQL() string {
 	return `SET NOCOUNT ON;
-SELECT 'INTERRUPTED|' + ISNULL(MIN(d.name), '')
+SELECT 'INTERRUPTED|' + ISNULL(MIN(d.name), '') + '|' + CAST(ISNULL(MIN(DATEDIFF(SECOND, d.create_date, GETDATE())), 0) AS varchar(20))
 FROM sys.databases d
-JOIN sys.availability_databases_cluster adc ON adc.database_name = d.name
-WHERE d.state_desc = 'RESTORING' AND d.replica_id IS NULL
+WHERE d.name = (
+    SELECT MIN(d2.name) FROM sys.databases d2
+    JOIN sys.availability_databases_cluster adc ON adc.database_name = d2.name
+    WHERE d2.state_desc = 'RESTORING' AND d2.replica_id IS NULL)
   AND NOT EXISTS (SELECT 1 FROM sys.dm_hadr_physical_seeding_stats WHERE end_time_utc IS NULL);`
+}
+
+// SeedAgesSQL (run on the primary) returns "SEEDAGE|<seconds>" for every seed of the database to the replica
+// that did not complete, and nothing unless the local copy of the database is online.
+func SeedAgesSQL(replicaName, database string) string {
+	return fmt.Sprintf(`SET NOCOUNT ON;
+SELECT 'SEEDAGE|' + CAST(DATEDIFF(SECOND, s.start_time, GETUTCDATE()) AS varchar(20))
+FROM sys.dm_hadr_automatic_seeding s
+JOIN sys.availability_replicas ar ON s.ag_remote_replica_id = ar.replica_id
+JOIN sys.availability_databases_cluster adc ON s.ag_db_id = adc.group_database_id
+JOIN sys.databases d ON d.name = adc.database_name AND d.state_desc = 'ONLINE'
+WHERE ar.replica_server_name = '%s' AND adc.database_name = N'%s' AND s.current_state <> N'COMPLETED';`,
+		escapeSQLString(replicaName), escapeSQLString(database))
+}
+
+// DropInterruptedSeedSQL drops the partial copy, unless it was joined or a seed started in the meantime.
+func DropInterruptedSeedSQL(database string) string {
+	return fmt.Sprintf(`SET NOCOUNT ON;
+IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'%s' AND state_desc = 'RESTORING' AND replica_id IS NULL)
+   AND NOT EXISTS (SELECT 1 FROM sys.dm_hadr_physical_seeding_stats WHERE end_time_utc IS NULL)
+    DROP DATABASE %s;
+ELSE THROW 50000, 'The copy is in use', 1;`, escapeSQLString(database), quoteBracketIdentifier(database))
+}
+
+// SetSeedingModeSQL changes how a replica is seeded (run on the primary). MANUAL cancels a seed that
+// is still listed as running, and AUTOMATIC starts a new one.
+func SetSeedingModeSQL(agName, replicaName, mode string) string {
+	return fmt.Sprintf("ALTER AVAILABILITY GROUP %s MODIFY REPLICA ON N'%s' WITH (SEEDING_MODE = %s);",
+		sanitizeIdentifier(agName), escapeSQLString(replicaName), mode)
 }
 
 // RevertProgressSQL returns "REVERTING|<databases>|<KB left to undo>" for the local replica.

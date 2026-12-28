@@ -300,22 +300,47 @@ func parseLocalReplicaState(stdout string) (LocalReplicaState, error) {
 	return LocalReplicaState{}, nil
 }
 
-// GetInterruptedSeed returns the AG database whose seed to this pod was interrupted, or "".
-func (e *Executor) GetInterruptedSeed(ctx context.Context, namespace, podName, containerName, saPassword string) (string, error) {
+// GetInterruptedSeed returns the AG database whose seed to this pod was interrupted, or "", and the age of its copy.
+func (e *Executor) GetInterruptedSeed(ctx context.Context, namespace, podName, containerName, saPassword string) (string, time.Duration, error) {
 	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, InterruptedSeedSQL())
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	return parseInterruptedSeed(res.Stdout)
 }
 
-func parseInterruptedSeed(stdout string) (string, error) {
+func parseInterruptedSeed(stdout string) (string, time.Duration, error) {
 	for line := range strings.SplitSeq(stdout, "\n") {
-		if database, ok := strings.CutPrefix(strings.TrimSpace(line), "INTERRUPTED|"); ok {
-			return database, nil
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "INTERRUPTED|")
+		if !ok {
+			continue
+		}
+		// A database name may itself contain the separator.
+		if i := strings.LastIndex(rest, "|"); i >= 0 {
+			age, err := strconv.Atoi(rest[i+1:])
+			return rest[:i], time.Duration(age) * time.Second, err
 		}
 	}
-	return "", fmt.Errorf("no seed state in output %q", stdout)
+	return "", 0, fmt.Errorf("no seed state in output %q", stdout)
+}
+
+// GetSeedAges returns how long ago each incomplete seed of the database to the replica started, as seen by the primary.
+func (e *Executor) GetSeedAges(ctx context.Context, namespace, primary, containerName, saPassword, replicaName, database string) ([]time.Duration, error) {
+	res, err := e.ExecSQL(ctx, namespace, primary, containerName, saPassword, SeedAgesSQL(replicaName, database))
+	if err != nil {
+		return nil, err
+	}
+	var ages []time.Duration
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "SEEDAGE|"); ok {
+			age, err := strconv.Atoi(value)
+			if err != nil {
+				return nil, err
+			}
+			ages = append(ages, time.Duration(age)*time.Second)
+		}
+	}
+	return ages, nil
 }
 
 // GetRevertProgress reports whether the pod has databases in REVERTING state and how much is left to undo.
@@ -349,8 +374,8 @@ func (e *Executor) GetReplicaConfig(ctx context.Context, namespace, podName, con
 func parseReplicaConfig(stdout string) (map[string]ReplicaConfig, error) {
 	configs := map[string]ReplicaConfig{}
 	for line := range strings.SplitSeq(stdout, "\n") {
-		if fields := strings.Split(strings.TrimSpace(line), "|"); len(fields) == 4 && fields[0] == "CONFIG" {
-			configs[fields[1]] = ReplicaConfig{AvailabilityMode: fields[2], AllowConnections: fields[3]}
+		if fields := strings.Split(strings.TrimSpace(line), "|"); len(fields) == 5 && fields[0] == "CONFIG" {
+			configs[fields[1]] = ReplicaConfig{AvailabilityMode: fields[2], AllowConnections: fields[3], Connected: fields[4] == "CONNECTED"}
 		}
 	}
 	// An empty result would look as if every replica had to be added.

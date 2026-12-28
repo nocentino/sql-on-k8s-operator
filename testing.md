@@ -80,7 +80,7 @@ All three test plans exercise scenarios A, B, C and E. Scenario D has no load ve
 | **Test A — Planned rotation** | `test-a-planned-stub.sh` | `test-a-load.sh` | Coordinated failover: 0→1→2→0. Each hop takes the AG offline on the old primary and runs `ALTER AG FAILOVER` on the new one directly in SQL Server, and the operator has to follow. |
 | **Test B — Unplanned failover** | `test-b-unplanned-stub.sh` | `test-b-load.sh` | Force-delete the primary pod 3 times. The operator detects the failure, promotes a sync secondary, and recovers the restarted replica via bilateral HADR endpoint restart. |
 | **Test C — PreStop hook** | `test-c-prestop-stub.sh` | `test-c-load.sh` | Graceful delete (30-second grace period) 3 times. The preStop lifecycle hook takes the AG offline on the old primary, runs `ALTER AG FAILOVER` on a synchronized secondary and then shuts SQL Server down, so the operator never triggers unplanned failover. |
-| **Test D — Slow failover** | `test-d-slow-failover.sh` | — | Cordon the node, then force-delete the primary. Its replacement stays Pending, so the operator promotes a secondary only after `failoverThresholdSeconds`. |
+| **Test D — Slow failover** | `test-d-slow-failover.sh` | — | Unplanned. Cordon the node, kill SQL Server and force-delete the primary. The preStop hook cannot hand over, and the replacement stays Pending, so the operator promotes a secondary only after `failoverThresholdSeconds`. An earlier promotion fails the test. |
 | **Test E — Frozen primary** | `test-e-sigstop-stub.sh` | `test-e-load.sh` | `SIGSTOP` the `sqlservr` process, once in the stub version and 3 times under load. The pod keeps running, so only the readiness probe reveals the failure. |
 
 ### Pass criteria
@@ -102,7 +102,7 @@ These tests change the AG instead of breaking it. Each one writes through the li
 | **Test G — Operator upgrade** | `test-g-operator-upgrade.sh <image>` | Change the operator image | Pods restart only if the new version changes the pod template, writes pause for less than 10 s |
 | **Test H — Recreate the AG resource** | `test-h-recreate-ag.sh` | Delete the resource while pod-0 is not the primary, then apply it again over the same volumes | Same primary, same AG id, volumes kept |
 | **Test I — Add a replica** | `test-i-add-replica.sh` | Add a replica, fail over to it and back, then change its availability mode and readable setting. Also tries to insert one in the middle of the list | It joins with the same data, can be the primary, SQL Server has the new settings, the insert is rejected |
-| **Test J — Interrupted seeding** | `test-j-interrupted-seed.sh` | Kill the last replica while it is being seeded, then follow the README recovery steps | `ReplicaRecoveryFailed` is set with reason `SeedingInterrupted`, then cleared after the recovery |
+| **Test J — Interrupted seeding** | `test-j-interrupted-seed.sh` | Kill the last replica while it is being seeded | The operator drops the incomplete copy and seeds again; no manual steps, no confirmed write is lost |
 
 All of them also require that no confirmed write is lost and that every replica is healthy at the end.
 
@@ -167,7 +167,7 @@ kubectl apply -f config/samples/sql_v1alpha1_sqlserveravailabilitygroup_3sync.ya
 | `test-g-operator-upgrade.sh` | Operator image change under write load |
 | `test-h-recreate-ag.sh` | Delete and recreate the AG resource over its volumes |
 | `test-i-add-replica.sh` | Add a replica, fail over to it and change its settings |
-| `test-j-interrupted-seed.sh` | Interrupt seeding and recover the replica |
+| `test-j-interrupted-seed.sh` | Interrupt seeding; the operator must seed again |
 
 ### Helper scripts (called by test scripts)
 

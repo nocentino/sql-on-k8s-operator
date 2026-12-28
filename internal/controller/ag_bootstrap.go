@@ -76,7 +76,7 @@ func planBootstrap(ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []re
 		target := chooseHeadlessTarget(ag, observations, "")
 		// The previous primary is unknown, so any synchronous replica could have been it.
 		for i := 0; target == "" && i < len(observations); i++ {
-			if ag.Spec.Replicas[i].AvailabilityMode == sqlv1alpha1.SynchronousCommit {
+			if effectiveReplica(ag, i).AvailabilityMode == sqlv1alpha1.SynchronousCommit {
 				target = chooseHeadlessTarget(ag, observations, observations[i].Pod)
 			}
 		}

@@ -240,6 +240,11 @@ func (in *SQLServerAvailabilityGroupStatus) DeepCopyInto(out *SQLServerAvailabil
 		*out = new(int32)
 		**out = **in
 	}
+	if in.DegradedReplicas != nil {
+		in, out := &in.DegradedReplicas, &out.DegradedReplicas
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]metav1.Condition, len(*in))

@@ -78,7 +78,7 @@ func secondaryIsHealthy(spec sqlv1alpha1.AGReplicaSpec, o replicaObservation) bo
 func switchoverTarget(ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation, primary string) string {
 	fallback := ""
 	for i, o := range observations {
-		spec := ag.Spec.Replicas[i]
+		spec := effectiveReplica(ag, i)
 		if o.Pod == primary || spec.AvailabilityMode != sqlv1alpha1.SynchronousCommit || !secondaryIsHealthy(spec, o) {
 			continue
 		}
@@ -111,7 +111,7 @@ func nextRolloutStep(
 
 	if primary == "" {
 		for i, o := range observations {
-			if o.Reachable && o.FailoverReady && ag.Spec.Replicas[i].AvailabilityMode == sqlv1alpha1.SynchronousCommit {
+			if o.Reachable && o.FailoverReady && effectiveReplica(ag, i).AvailabilityMode == sqlv1alpha1.SynchronousCommit {
 				return rolloutStep{rolloutWait, "", "waiting for a primary"}
 			}
 		}
@@ -132,7 +132,7 @@ func nextRolloutStep(
 		if p.Name == primary {
 			continue
 		}
-		healthy := secondaryIsHealthy(ag.Spec.Replicas[i], observations[i])
+		healthy := !isDegraded(ag, p.Name) && secondaryIsHealthy(ag.Spec.Replicas[i], observations[i])
 		switch {
 		case !p.Outdated && !healthy:
 			return rolloutStep{rolloutWait, p.Name, "waiting for the secondary to synchronize"}

@@ -239,7 +239,7 @@ After any failover, secondaries may lose database synchronization with the new p
 
 1. If a restart left the databases suspended, resume them. This is usually all a restarted replica needs.
 2. Otherwise re-issue `SET (ROLE = SECONDARY)` to force re-establishment of the database mirroring session. The **primary guard** ensures the operator never re-seats the pod recorded as the current primary — stale DMV data after a planned failover can briefly report the new primary as a NOT SYNCHRONIZING secondary.
-3. If the replica is actively seeding (automatic seeding has not yet delivered all databases), the operator skips re-seating to avoid destabilising the data transfer. If SQL Server restarted during seeding, the seed cannot continue; the operator then sets the condition `ReplicaRecoveryFailed` with reason `SeedingInterrupted`, see [Restart an interrupted seed](#restart-an-interrupted-seed).
+3. If the replica is actively seeding (automatic seeding has not yet delivered all databases), the operator skips re-seating to avoid destabilising the data transfer. If SQL Server restarted during seeding, the seed cannot continue; the operator then drops the incomplete copy and seeds again, see [Restart an interrupted seed](#restart-an-interrupted-seed).
 4. If the replica is still DISCONNECTED after 15 s, restart its HADR endpoint; after 30 s, restart the endpoints on both the secondary and the primary.
 5. A replica that is CONNECTED is left alone for 90 s after each re-seat, because SQL Server needs that long to resynchronize and every re-seat starts it over. Endpoint restarts follow only after 180 s and 270 s.
 
@@ -576,6 +576,8 @@ kill %1
 ### Availability Group — restart an interrupted seed
 
 <a id="restart-an-interrupted-seed"></a>
+
+The operator restarts an interrupted seed itself, up to three times. It drops only a copy that is still `RESTORING`, never joined the AG, and appeared when a seed recorded on the primary started, so a backup that you restore by hand is left alone. In all other cases it sets the condition `ReplicaRecoveryFailed` with reason `SeedingInterrupted` and leaves the replica to you.
 
 Check the replica's error log first: running out of memory (Msg 701) is a common cause, and the next seed fails the same way until you raise the container memory limit. Seeding needs memory on top of `memory.memorylimitmb`, so leave a wide margin between the two: in tests 1 GiB was not enough and 4 GiB was.
 
