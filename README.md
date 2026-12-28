@@ -15,7 +15,7 @@ For a detailed introduction to see [Introducing sql-on-k8s-operator](https://www
 - [Volume Expansion](#volume-expansion)
 - [Admission Webhooks](#admission-webhooks)
 - [API Reference](#api-reference)
-- [Testing Failover](#testing-failover)
+- [Testing](#testing)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
 - [Uninstall](#uninstall)
@@ -462,14 +462,14 @@ Webhook certificates are provisioned by cert-manager (see `config/certmanager/`)
 | `replicaStatuses` | []AGReplicaStatus | Per-replica role, synchronization state, and connectivity |
 | `conditions` | []Condition | Includes `BootstrapFailed` when the circuit breaker trips after repeated bootstrap failures |
 
-## Testing Failover
+## Testing
 
-See [testing.md](testing.md) for full details on test plans, scripts, and load testing under TPC-C.
+See [testing.md](testing.md) for all tests: the unit tests, the e2e suite, the failover scenarios with and without TPC-C load, and the lifecycle scenarios (pod template changes, operator upgrades, recreating the AG, adding a replica, interrupted seeding).
 
-A quick smoke test using `test-ag-failover.sh`:
+A quick smoke test using `test-ag-failover.sh`, run from the repository root:
 
 ```bash
-./test-ag-failover.sh all
+./testing/test-ag-failover.sh all
 ```
 
 This deploys a three-replica AG, seeds a test database, and exercises both planned and unplanned failover with health checks at every state transition.
@@ -477,8 +477,9 @@ This deploys a three-replica AG, seeds a test database, and exercises both plann
 Additional helpers under `testing/`:
 
 - `setup-tpcc.sh` — restores the 5 GB `TPCC-5G.bak` from Azure Blob into the current primary, switches the database to FULL recovery, adds it to the AG, and waits for all three replicas to report `SYNCHRONIZED`.
-- `test-d-slow-failover.sh` — drives the slow-failover scenario used to validate the `failoverThresholdSeconds` timer and the NOT SYNCHRONIZING recovery ladder under a non-crash primary degradation.
-- `wait-synchronized.sh` — dynamically discovers the current primary (via `status.primaryReplica`) before polling `sys.dm_hadr_availability_replica_states`, so it keeps working after unplanned failovers rotate the role off `mssql-ag-0`.
+- `test-d-slow-failover.sh` — cordons the primary's node and force-deletes its pod, so that failover happens only after `failoverThresholdSeconds`.
+- `write-check.sh` — checks that no confirmed write is lost during a test and measures how long writes pause.
+- `wait-synchronized.sh` — finds the current primary by asking each replica before polling `sys.dm_hadr_availability_replica_states`, so it keeps working after unplanned failovers rotate the role off `mssql-ag-0`.
 
 ## Troubleshooting
 
@@ -616,7 +617,7 @@ kubectl apply -f config/crd/bases/sql.mssql.microsoft.com_sqlserverinstances.yam
 # Run unit tests
 make test
 
-# Run end-to-end tests against the current kubeconfig context
+# Run the e2e suite in a Kind cluster; read testing.md first, it uses the current kubeconfig context
 make test-e2e
 
 # Regenerate CRDs and RBAC after editing *_types.go

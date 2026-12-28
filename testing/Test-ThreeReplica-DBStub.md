@@ -25,6 +25,7 @@ Store all logs and outputs in a structured directory for post-test analysis in .
       BACKUP DATABASE [tpcc] TO DISK = 'NUL' WITH NO_COMPRESSION, STATS = 50;
       BACKUP LOG [tpcc] TO DISK = 'NUL' WITH NO_COMPRESSION, STATS = 50;
       ```
+    - Alternatively, run `setup-db.sh`. It creates `testdb` instead, which tests F to J need, and also does step 3.
 
 3. **AG Integration & Synchronization**:
    - Add the database to the AG.
@@ -32,10 +33,11 @@ Store all logs and outputs in a structured directory for post-test analysis in .
 
 4. **Failover Execution**:
    - Without running a load test, execute the following failover scenarios:
-   - A real DBA wouldn't attempt a failover until the databaes are heathly and synchronized, so we should do the same here. Don't block the tests on time, but replication state, but cap out the test at 60 seconds. if a replica is lost and permanently not healthy, fail the test.
-   - **Test A (Planned Rotation)**: Execute a coordinated failover sequence: `0 -> 1`, then `1 -> 2`, then `2 -> 0`. Ensure all replicas return to a `HEALTHY` and `SYNCHRONIZED` synchronization state between each hop. Monitor for any errors. If an error is encountered, fail the test and start troubleshooting.
-   - **Test B (Unplanned Failover)**: Simulate a hard failure by `SIGKILL`ing the SQL Server process or deleting the primary Pod 3 consecutive times. Allow the operator to detect the failure and perform an automatic promotion. Wait for all replicas to reach a steady `HEALTHY` state before the next kill. If an error is encountered, fail the test and start troubleshooting.
-   - **Test C (Unplanned Failover)**: Simulate a grey failure by `SIGSTOP`ing the SQL Server process 3 consecutive times. Allow the operator to detect the failure and perform an automatic promotion. Wait for all replicas to reach a steady `HEALTHY` state before the next kill. If an error is encountered, fail the test and start troubleshooting.
+   - A real DBA wouldn't attempt a failover until the databaes are heathly and synchronized, so we should do the same here. Don't block the tests on time, but replication state, but cap out the test at 120 seconds (300 seconds for Test E). if a replica is lost and permanently not healthy, fail the test.
+   - **Test A (Planned Rotation, `test-a-planned-stub.sh`)**: Execute a coordinated failover sequence: `0 -> 1`, then `1 -> 2`, then `2 -> 0`. Ensure all replicas return to a `HEALTHY` and `SYNCHRONIZED` synchronization state between each hop. Monitor for any errors. If an error is encountered, fail the test and start troubleshooting.
+   - **Test B (Unplanned Failover, `test-b-unplanned-stub.sh`)**: Simulate a hard failure by `SIGKILL`ing the SQL Server process or deleting the primary Pod 3 consecutive times. Allow the operator to detect the failure and perform an automatic promotion. Wait for all replicas to reach a steady `HEALTHY` state before the next kill. If an error is encountered, fail the test and start troubleshooting.
+   - **Test C (PreStop Hook, `test-c-prestop-stub.sh`)**: Delete the primary Pod with a 30-second grace period 3 consecutive times. The preStop hook must move the primary role before the Pod stops, without an unplanned failover by the operator. If an error is encountered, fail the test and start troubleshooting.
+   - **Test E (Frozen Primary, `test-e-sigstop-stub.sh`)**: Simulate a grey failure by `SIGSTOP`ing the SQL Server process. The script does one round; run it 3 consecutive times. Allow the operator to detect the failure and perform an automatic promotion. Wait for all replicas to reach a steady `HEALTHY` state before the next kill. If an error is encountered, fail the test and start troubleshooting.
 
 5. **Log Collection & Forensic Analysis**:
     - Export the operator controller logs, store them in `./testing/logs/

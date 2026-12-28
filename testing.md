@@ -1,6 +1,59 @@
 # Testing
 
-This document covers the failover and lifecycle testing infrastructure for the sql-on-k8s-operator. All scripts live in the `testing/` directory.
+This document covers all tests of the sql-on-k8s-operator:
+
+| Kind | Where | Needs | Runs in CI |
+|------|-------|-------|------------|
+| [Unit tests](#unit-tests) | `internal/` | Nothing; `make test` downloads the envtest binaries | Every push and pull request |
+| [E2E suite](#e2e-suite) | `test/e2e/` | Docker and Kind | Every push and pull request |
+| [Failover scenarios A to E](#failover-scenarios) | `testing/` | A cluster with a running AG | No |
+| [Lifecycle scenarios F to J](#lifecycle-scenarios) | `testing/` | A cluster with a running AG | No |
+| [End-to-end failover script](#end-to-end-failover-test) | `testing/` | A cluster with the operator | No |
+
+## Unit tests
+
+```bash
+make test
+```
+
+These run without SQL Server. The controller and webhook tests use envtest, a real Kubernetes API server without nodes.
+
+| Package | What it tests |
+|---------|---------------|
+| `internal/controller` | The objects created for instances and AGs, the generated `mssql.conf`, and the probe and preStop scripts. Also the decisions for bootstrap, rollout order, finding the primary, failover targets, adding replicas and recovery back-off |
+| `internal/sqlutil` | The generated T-SQL, name and string escaping, that planned failover never forces data loss, and parsing of SQL Server output |
+| `internal/webhook/v1alpha1` | Which new resources and changes are accepted or rejected |
+
+## E2E suite
+
+```bash
+make test-e2e
+```
+
+This builds the operator image, creates the Kind cluster `sql-on-k8s-operator-test-e2e`, installs cert-manager and the operator, runs the suite with real SQL Server pods, and deletes the Kind cluster.
+
+**Check your kubectl context first.** The suite uses the current context. Creating the Kind cluster switches to it, but if the cluster already exists the context stays as it is and the suite runs against whatever cluster you are connected to.
+
+| File | What it tests |
+|------|---------------|
+| `e2e_test.go` | The operator runs, serves metrics, and has its webhook certificate |
+| `instance_test.go` | A standalone instance starts, answers queries, stores data and reports Available |
+| `ag_bootstrap_test.go` | All replicas start, get the right role and connect, and the listener exists |
+| `ag_databases_test.go` | Adding a database to the AG and removing it again |
+| `ag_failover_test.go` | Planned failover, and failover after the primary pod is killed, keep all rows |
+| `ag_replicas_test.go` | The AG starts with 2 replicas; the third one joins with its settings and data. Removing a replica is rejected |
+| `ag_safety_test.go` | Exactly one primary, all replicas visible, secondaries receive new data, and an AG whose pods cannot start is never reported as initialized |
+
+| Environment variable | Effect |
+|----------------------|--------|
+| `IMG` | Operator image to test (default `sql-on-k8s-operator:latest`) |
+| `BUILD_IMAGE_SKIP=true` | Do not build the image |
+| `KIND_CLUSTER_SKIP=true` | Do not load the image into Kind |
+| `CERT_MANAGER_INSTALL_SKIP=true` | Do not install cert-manager |
+
+Logs, events and AG state of failed tests are saved to `/tmp/e2e-artifacts`.
+
+The rest of this document covers the scripts in the `testing/` directory. They use the current kubectl context too.
 
 ## Test plans
 
@@ -16,19 +69,19 @@ Same failover scenarios but with a real 6.3 GB TPC-C database (50 warehouses) re
 
 ### 3. TPCC-5G database — under TPC-C load ([Test-ThreeReplica-TPCC-5G-Load.md](testing/Test-ThreeReplica-TPCC-5G-Load.md))
 
-The full validation. Restores the same 6.3 GB database, starts HammerDB TPC-C workload (50 warehouses, 8 virtual users), waits 5 minutes for steady state, then runs failover scenarios under continuous transactional pressure. HammerDB is stopped before each failover and restarted after recovery.
+The full validation. Restores the same 6.3 GB database, starts HammerDB TPC-C workload (50 warehouses, 8 virtual users), waits 5 minutes for steady state (2 minutes for test E), then runs failover scenarios under continuous transactional pressure. HammerDB is stopped before each failover and restarted after recovery.
 
 ## Failover scenarios
 
-All three test plans exercise scenarios A to C. D and E cover slower failure modes:
+All three test plans exercise scenarios A, B, C and E. Scenario D has no load version and is run on its own:
 
 | Scenario | Script (stub) | Script (load) | What it tests |
 |----------|--------------|---------------|---------------|
-| **Test A — Planned rotation** | `test-a-planned-stub.sh` | `test-a-load.sh` | Coordinated failover: 0→1→2→0. Each hop uses `ALTER AG FAILOVER` with external cluster session context. Validates the preStop hook path. |
+| **Test A — Planned rotation** | `test-a-planned-stub.sh` | `test-a-load.sh` | Coordinated failover: 0→1→2→0. Each hop runs `ALTER AG FAILOVER` directly in SQL Server with the external cluster session context, and the operator has to follow. |
 | **Test B — Unplanned failover** | `test-b-unplanned-stub.sh` | `test-b-load.sh` | Force-delete the primary pod 3 times. The operator detects the failure, promotes a sync secondary, and recovers the restarted replica via bilateral HADR endpoint restart. |
-| **Test C — PreStop hook** | `test-c-prestop-stub.sh` | `test-c-load.sh` | Graceful delete (with grace period) 3 times. The preStop lifecycle hook takes the AG offline on the old primary, runs `ALTER AG FAILOVER` on a synchronized secondary and then shuts SQL Server down, so the operator never triggers unplanned failover. |
+| **Test C — PreStop hook** | `test-c-prestop-stub.sh` | `test-c-load.sh` | Graceful delete (30-second grace period) 3 times. The preStop lifecycle hook takes the AG offline on the old primary, runs `ALTER AG FAILOVER` on a synchronized secondary and then shuts SQL Server down, so the operator never triggers unplanned failover. |
 | **Test D — Slow failover** | `test-d-slow-failover.sh` | — | Cordon the node, then force-delete the primary. Its replacement stays Pending, so the operator promotes a secondary only after `failoverThresholdSeconds`. |
-| **Test E — Frozen primary** | `test-e-sigstop-stub.sh` | `test-e-load.sh` | `SIGSTOP` the `sqlservr` process. The pod keeps running, so only the readiness probe reveals the failure. |
+| **Test E — Frozen primary** | `test-e-sigstop-stub.sh` | `test-e-load.sh` | `SIGSTOP` the `sqlservr` process, once in the stub version and 3 times under load. The pod keeps running, so only the readiness probe reveals the failure. |
 
 ### Pass criteria
 
@@ -83,7 +136,7 @@ kubectl apply -f config/samples/sql_v1alpha1_sqlserveravailabilitygroup_3sync.ya
 
 ## End-to-end failover test
 
-`test-ag-failover.sh` is a self-contained script that deploys an AG from scratch and exercises both planned and unplanned failover. It does not require HammerDB or a pre-existing database.
+`test-ag-failover.sh` deploys the 2 sync + 1 async sample AG from scratch and exercises both planned and unplanned failover. The operator must already be installed. It does not require HammerDB or a pre-existing database. Run it from the repository root.
 
 ```bash
 ./testing/test-ag-failover.sh all        # Run all 5 phases
@@ -154,4 +207,4 @@ The load test scripts (`test-a-load.sh`, `test-b-load.sh`, `test-c-load.sh`, `te
 
 ## Output
 
-All test scripts save their results to `testing/logs/`. Tests A to E also save a CSV from `monitor-ag.sh` with 1-second snapshots of replica role, sync state, and pod readiness for post-test analysis.
+Tests A to J save their results to `testing/logs/`. `test-ag-failover.sh` only prints them. Tests A to E also save a CSV from `monitor-ag.sh` with 1-second snapshots of replica role, sync state, and pod readiness for post-test analysis.

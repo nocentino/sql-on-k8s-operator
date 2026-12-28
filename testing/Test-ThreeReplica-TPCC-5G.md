@@ -23,9 +23,11 @@ Store all logs and outputs in a structured directory for post-test analysis in .
 
 4. **Failover Execution**:
    - Without running a load test, execute the following failover scenarios:
-   - A real DBA wouldn't attempt this failover until the databaes are heathly and synchronized, so we should do the same here. Don't block the tests on time, but replication state, but cap out the test at 60 seconds. if a replica is lost and permanently not healthy, fail the test.
-   - **Test A (Planned Rotation)**: Execute a coordinated failover sequence: `0 -> 1`, then `1 -> 2`, then `2 -> 0`. Ensure all replicas return to a `HEALTHY` and `SYNCHRONIZED` synchronization state between each hop. Monitor for any errors.
-   - **Test B (Unplanned Failover)**: Simulate a hard failure by `SIGKILL`ing the SQL Server process or deleting the primary Pod 3 consecutive times. Allow the operator to detect the failure and perform an automatic promotion. Wait for the cluster to reach a steady `HEALTHY` state before the next kill.
+   - A real DBA wouldn't attempt this failover until the databaes are heathly and synchronized, so we should do the same here. Don't block the tests on time, but replication state, but cap out the test at 120 seconds (300 seconds for Test E). if a replica is lost and permanently not healthy, fail the test.
+   - **Test A (Planned Rotation, `test-a-planned-stub.sh`)**: Execute a coordinated failover sequence: `0 -> 1`, then `1 -> 2`, then `2 -> 0`. Ensure all replicas return to a `HEALTHY` and `SYNCHRONIZED` synchronization state between each hop. Monitor for any errors.
+   - **Test B (Unplanned Failover, `test-b-unplanned-stub.sh`)**: Simulate a hard failure by `SIGKILL`ing the SQL Server process or deleting the primary Pod 3 consecutive times. Allow the operator to detect the failure and perform an automatic promotion. Wait for the cluster to reach a steady `HEALTHY` state before the next kill.
+   - **Test C (PreStop Hook, `test-c-prestop-stub.sh`)**: Delete the primary Pod with a 30-second grace period 3 consecutive times. The preStop hook must move the primary role before the Pod stops, without an unplanned failover by the operator.
+   - **Test E (Frozen Primary, `test-e-sigstop-stub.sh`)**: Simulate a grey failure by `SIGSTOP`ing the SQL Server process. The script does one round; run it 3 consecutive times, and wait for all replicas to reach a steady `HEALTHY` state in between.
 
 5. **Log Collection & Forensic Analysis**:
     - Export the operator controller logs, store them in `./testing/logs/
