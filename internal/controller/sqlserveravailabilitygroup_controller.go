@@ -1327,6 +1327,9 @@ func setPrimary(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) {
 	ag.Status.PrimaryReplica = podName
 }
 
+// primaryDownPoll is how often a failed primary is checked for having restarted.
+const primaryDownPoll = 2 * time.Second
+
 // startupGrace covers the readiness probe's initial delay and a few attempts.
 const startupGrace = 90 * time.Second
 
@@ -1907,7 +1910,9 @@ func (r *SQLServerAvailabilityGroupReconciler) handle41104(
 		// Restart endpoint on the PRIMARY too — the transport timeout is bilateral;
 		// the primary also caches stale connection state for the returning replica
 		// and won't attempt a fresh connection until its own endpoint is cycled.
-		if ag.Status.PrimaryReplica != "" && ag.Status.PrimaryReplica != podName {
+		// That pauses writes, so it waits while another secondary keeps the AG working.
+		if ag.Status.PrimaryReplica != "" && ag.Status.PrimaryReplica != podName &&
+			(!hasHealthyPeer(ag, podName) || stuckDuration >= reseatCooldown) {
 			log.Info("Restarting HADR endpoint on primary to clear bilateral transport state",
 				"primary", ag.Status.PrimaryReplica)
 			if _, epErr := exec.ExecSQL(ctx, ag.Namespace, ag.Status.PrimaryReplica, containerName, saPassword,
@@ -1981,25 +1986,58 @@ func hasHealthyPeer(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) 
 	})
 }
 
-// reattachSecondaries makes the surviving secondaries follow a newly promoted primary at once. It can hold
-// commits until one of them is synchronized, and left alone they take much longer to reconnect.
+// reattachTimeout limits how long a failover waits for the first secondary to follow the new primary.
+const reattachTimeout = 25 * time.Second
+
+// followsPrimary reports whether a secondary is synchronized with the current primary.
+func followsPrimary(o replicaObservation) bool {
+	return o.Reachable && o.Role == agRoleSecondary && o.Connected && (o.Health == agHealthy || o.Databases == 0)
+}
+
+// needsReattach excludes replicas that were not synchronized, such as one that is being seeded.
+func needsReattach(o replicaObservation) bool {
+	return o.Reachable && !followsPrimary(o) && (o.Role == agRoleResolving || (o.Role == agRoleSecondary && o.FailoverReady))
+}
+
+// reattachSecondaries makes the secondaries follow a newly promoted primary, which can hold commits until one
+// is synchronized. SQL Server ignores the command until the replica has connected to the new primary, so it is
+// repeated, with growing gaps because each one starts the synchronization over.
 func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
-	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor,
-	saPassword, newPrimary string, observations []replicaObservation,
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword string,
 ) {
-	for _, o := range observations {
-		if !o.Reachable || o.Pod == newPrimary || o.Role != agRoleSecondary {
-			continue
+	log := logf.FromContext(ctx)
+	ctx, cancel := context.WithTimeout(ctx, reattachTimeout)
+	defer cancel()
+	start := time.Now()
+	next := map[string]time.Time{}
+	gap := map[string]time.Duration{}
+	for ctx.Err() == nil {
+		observations := observeReplicas(ctx, ag, exec, saPassword)
+		for i, o := range observations {
+			if followsPrimary(o) && effectiveReplica(ag, i).AvailabilityMode == sqlv1alpha1.SynchronousCommit {
+				log.Info("A secondary follows the new primary", "pod", o.Pod, "after", time.Since(start).Round(100*time.Millisecond))
+				return
+			}
 		}
-		reseatCtx, cancel := context.WithTimeout(ctx, fenceTimeout)
-		_, err := exec.ExecSQL(reseatCtx, ag.Namespace, o.Pod, containerName, saPassword, sqlutil.SetRoleToSecondarySQL(ag.Spec.AGName))
-		cancel()
-		if err != nil {
-			logf.FromContext(ctx).Info("Could not reattach a secondary to the new primary yet; will retry", "pod", o.Pod, "err", err)
-			continue
+		for _, o := range observations {
+			if o.Pod == ag.Status.PrimaryReplica || !needsReattach(o) || time.Now().Before(next[o.Pod]) ||
+				r.isReverting(ctx, ag, exec, saPassword, o.Pod) {
+				continue
+			}
+			_, err := exec.ExecSQL(ctx, ag.Namespace, o.Pod, containerName, saPassword, sqlutil.SetRoleToSecondarySQL(ag.Spec.AGName))
+			log.Info("Asked a replica to follow the new primary", "pod", o.Pod, "role", o.Role, "err", err)
+			gap[o.Pod] = max(2*gap[o.Pod], 2*time.Second)
+			next[o.Pod] = time.Now().Add(gap[o.Pod])
+			if err == nil {
+				r.reseatFirstFailureTime.Store(lastReseatKey(ag, o.Pod), time.Now())
+			}
 		}
-		r.reseatFirstFailureTime.Store(lastReseatKey(ag, o.Pod), time.Now())
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
+	log.Info("No secondary follows the new primary yet; will retry", "primary", ag.Status.PrimaryReplica)
 }
 
 func lastReseatKey(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) string {
@@ -2322,23 +2360,38 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 	}
 
 	now := metav1.Now()
-	setPrimary(ag, targetPod)
-	ag.Status.PrimaryNotReadySince = nil
-	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
-	clearFailoverBlockedCondition(ag, "FailoverSucceeded")
-	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+	if err := r.completeFailover(ctx, ag, exec, saPassword, patch, targetPod, metav1.Condition{
 		Type:               "Failover",
 		Status:             metav1.ConditionTrue,
 		Reason:             "HeadlessAGFailover",
 		Message:            fmt.Sprintf("Failover from headless AG: %s → %s", primaryPodName, targetPod),
 		ObservedGeneration: ag.Generation,
 		LastTransitionTime: now,
-	})
-	if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
-		return ctrl.Result{}, fmt.Errorf("could not update status after headless failover: %w", sErr)
+	}); err != nil {
+		return ctrl.Result{}, fmt.Errorf("could not update status after headless failover: %w", err)
 	}
 	log.Info("Headless AG failover succeeded", "ag", ag.Spec.AGName, "newPrimary", targetPod, "formerPrimary", primaryPodName)
-	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+}
+
+// completeFailover moves the listener to the new primary, records it, and waits until a secondary follows it.
+func (r *SQLServerAvailabilityGroupReconciler) completeFailover(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor,
+	saPassword string, patch client.Patch, newPrimary string, condition metav1.Condition,
+) error {
+	setPrimary(ag, newPrimary)
+	ag.Status.PrimaryNotReadySince = nil
+	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
+	clearFailoverBlockedCondition(ag, "FailoverSucceeded")
+	apimeta.SetStatusCondition(&ag.Status.Conditions, condition)
+	if err := r.reconcilePodLabels(ctx, ag); err != nil {
+		logf.FromContext(ctx).Error(err, "Could not point the listener at the new primary; will retry", "pod", newPrimary)
+	}
+	if err := r.Status().Patch(ctx, ag, patch); err != nil {
+		return err
+	}
+	r.reattachSecondaries(ctx, ag, exec, saPassword)
+	return nil
 }
 
 // isUnsynchronizedError returns true when a failover exec result contains SQL Server
@@ -2649,6 +2702,13 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		log.Info("Primary has just started and is not Ready yet; not counting it as failed", "pod", primaryPodName)
 		return ctrl.Result{}, nil
 	}
+	// After a restart it answers as RESOLVING long before it is Ready, so waiting for the threshold gains nothing.
+	// A stopping pod is left alone, because its preStop hook may be promoting a secondary right now.
+	if podGetErr == nil && !podReady && primaryPod.DeletionTimestamp.IsZero() {
+		if result, hErr := r.failoverHeadlessAG(ctx, ag, primaryPodName, patch); hErr != nil || result != (ctrl.Result{}) {
+			return result, hErr
+		}
+	}
 	threshold := max(time.Duration(af.FailoverThresholdSeconds)*time.Second, 10*time.Second)
 	now := metav1.Now()
 
@@ -2659,7 +2719,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		if err := r.Status().Patch(ctx, ag, patch); err != nil {
 			return ctrl.Result{}, fmt.Errorf("could not set PrimaryNotReadySince: %w", err)
 		}
-		return ctrl.Result{RequeueAfter: threshold}, nil
+		return ctrl.Result{RequeueAfter: primaryDownPoll}, nil
 	}
 
 	elapsed := time.Since(ag.Status.PrimaryNotReadySince.Time)
@@ -2667,7 +2727,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		remaining := threshold - elapsed
 		log.Info("Primary pod NotReady; waiting for threshold",
 			"pod", primaryPodName, "elapsed", elapsed.Round(time.Second), "remaining", remaining.Round(time.Second))
-		return ctrl.Result{RequeueAfter: remaining}, nil
+		return ctrl.Result{RequeueAfter: min(remaining, primaryDownPoll)}, nil
 	}
 
 	// Threshold exceeded — before issuing FAILOVER, verify that no other replica
@@ -2727,25 +2787,18 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		}
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
-	r.reattachSecondaries(ctx, ag, exec, saPassword, targetPod, observations)
-
-	setPrimary(ag, targetPod)
-	ag.Status.PrimaryNotReadySince = nil
-	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
-	clearFailoverBlockedCondition(ag, "FailoverSucceeded")
-	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+	if err := r.completeFailover(ctx, ag, exec, saPassword, patch, targetPod, metav1.Condition{
 		Type:               "Failover",
 		Status:             metav1.ConditionTrue,
 		Reason:             "UnplannedFailover",
 		Message:            fmt.Sprintf("Automatic failover from %s to %s after primary was NotReady for %s", primaryPodName, targetPod, elapsed.Round(time.Second)),
 		ObservedGeneration: ag.Generation,
 		LastTransitionTime: now,
-	})
-	if err := r.Status().Patch(ctx, ag, patch); err != nil {
+	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("could not update status after failover: %w", err)
 	}
 	log.Info("Automatic unplanned failover succeeded", "ag", ag.Spec.AGName, "newPrimary", targetPod, "formerPrimary", primaryPodName)
-	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 }
 
 // mapPodToAG maps an AG replica pod back to a reconcile request for its owning

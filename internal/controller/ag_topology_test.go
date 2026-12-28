@@ -71,6 +71,9 @@ func TestHasHiddenPrimary(t *testing.T) {
 	if hasHiddenPrimary([]replicaObservation{unreachable, disconnected}) {
 		t.Error("a disconnected secondary must not block failover")
 	}
+	if hasHiddenPrimary([]replicaObservation{observed("ag-0", agRoleResolving, 1, true, false), connected}) {
+		t.Error("no primary can hide when every replica answered")
+	}
 	if hasHiddenPrimary([]replicaObservation{observed("ag-0", agRolePrimary, 1, true, true), connected}) {
 		t.Error("a visible primary is not hidden")
 	}

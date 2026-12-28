@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"sync"
 
 	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
 	"github.com/anocentino/sql-on-k8s-operator/internal/sqlutil"
@@ -35,11 +36,15 @@ func observeReplicas(
 	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword string,
 ) []replicaObservation {
 	observations := make([]replicaObservation, len(ag.Spec.Replicas))
+	var wg sync.WaitGroup
 	for i := range ag.Spec.Replicas {
-		pod := podNameForReplica(ag, i)
-		state, err := exec.GetLocalReplicaState(ctx, ag.Namespace, pod, containerName, saPassword, ag.Spec.AGName)
-		observations[i] = replicaObservation{Pod: pod, Reachable: err == nil, LocalReplicaState: state}
+		wg.Go(func() {
+			pod := podNameForReplica(ag, i)
+			state, err := exec.GetLocalReplicaState(ctx, ag.Namespace, pod, containerName, saPassword, ag.Spec.AGName)
+			observations[i] = replicaObservation{Pod: pod, Reachable: err == nil, LocalReplicaState: state}
+		})
 	}
+	wg.Wait()
 	return observations
 }
 
@@ -64,16 +69,17 @@ func resolvePrimary(observations []replicaObservation) (primary string, ambiguou
 }
 
 // hasHiddenPrimary reports a live primary the operator cannot see: secondaries are only CONNECTED to one.
+// They also stay CONNECTED for about 10 s after it died, so the sign counts only while a replica is unreachable.
 func hasHiddenPrimary(observations []replicaObservation) bool {
 	if primary, _ := resolvePrimary(observations); primary != "" {
 		return false
 	}
+	connected, unreachable := false, false
 	for _, o := range observations {
-		if o.Role == agRoleSecondary && o.Connected {
-			return true
-		}
+		connected = connected || (o.Role == agRoleSecondary && o.Connected)
+		unreachable = unreachable || !o.Reachable
 	}
-	return false
+	return connected && unreachable
 }
 
 // chooseHeadlessTarget returns a replica known to hold all committed data, or "" if none is provably safe.

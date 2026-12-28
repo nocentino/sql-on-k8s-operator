@@ -41,6 +41,9 @@ import (
 // keep the reconciler responsive.
 const DefaultExecTimeout = 30 * time.Second
 
+// stateQueryTimeout bounds role and health queries, so that a frozen SQL Server cannot delay a failover.
+const stateQueryTimeout = 5 * time.Second
+
 // Executor runs T-SQL statements inside a running SQL Server pod using kubectl exec.
 type Executor struct {
 	Client     kubernetes.Interface
@@ -234,6 +237,8 @@ func (e *Executor) IsReady(ctx context.Context, namespace, podName, containerNam
 
 // GetAGRole returns the current AG role of the named instance (PRIMARY, SECONDARY, or RESOLVING).
 func (e *Executor) GetAGRole(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, stateQueryTimeout)
+	defer cancel()
 	query := fmt.Sprintf(`
 SET NOCOUNT ON;
 SELECT rs.role_desc
@@ -267,6 +272,8 @@ type LocalReplicaState struct {
 
 // GetLocalReplicaState queries the named pod for its own AG replica state.
 func (e *Executor) GetLocalReplicaState(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (LocalReplicaState, error) {
+	ctx, cancel := context.WithTimeout(ctx, stateQueryTimeout)
+	defer cancel()
 	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, LocalReplicaStateSQL(agName))
 	if err != nil {
 		return LocalReplicaState{}, err
