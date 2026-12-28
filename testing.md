@@ -118,7 +118,7 @@ kubectl apply -f config/samples/sql_v1alpha1_sqlserveravailabilitygroup_3sync.ya
 ```
 
 - `phase1-deploy.sh` installs the released version from `dist/install.yaml`, not your working copy.
-- Run test I last. Replicas cannot be removed, so the AG keeps the new one. The cluster needs room for one more SQL Server pod.
+- Run test I last. Replicas cannot be removed, so the AG keeps the new one. It is left asynchronous, and test E does not start unless every replica is synchronous. The cluster needs room for one more SQL Server pod.
 - Tests H and I report some write pauses without checking them. Test H stops all pods. Test I fails over directly in SQL Server, and the listener only follows once the operator notices the new primary (48 to 59 s when tested).
 - Test J drops `testdb` on the last replica and adds about 1 GB of rows if the database is smaller, because a small database is seeded before the pod can be killed.
 - Tests I and J seed a full copy of the database. If SQL Server restarts with Msg 701 during seeding, raise the memory limit, see [the README](README.md#restart-an-interrupted-seed).
