@@ -33,7 +33,7 @@ func bootstrapAGFixture(clusterType sqlv1alpha1.AGClusterType) *sqlv1alpha1.SQLS
 	return &sqlv1alpha1.SQLServerAvailabilityGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "ns"},
 		Spec: sqlv1alpha1.SQLServerAvailabilityGroupSpec{
-			ClusterType: clusterType, Replicas: []sqlv1alpha1.AGReplicaSpec{replica, replica}},
+			AGName: "AG1", ClusterType: clusterType, Replicas: []sqlv1alpha1.AGReplicaSpec{replica, replica}},
 	}
 }
 

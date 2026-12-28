@@ -330,6 +330,21 @@ func TestCopyCameFromSeed(t *testing.T) {
 	}
 }
 
+func TestHasHealthyPeer(t *testing.T) {
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{}
+	ag.Status.ReplicaStatuses = []sqlv1alpha1.AGReplicaStatus{
+		{Name: "ag-0", Role: agRolePrimary, SynchronizationState: agHealthy},
+		{Name: "ag-1", Role: agRoleSecondary, SynchronizationState: agHealthy},
+		{Name: "ag-2", Role: agRoleSecondary, SynchronizationState: "NOT_HEALTHY"},
+	}
+	if !hasHealthyPeer(ag, "ag-2") {
+		t.Error("ag-1 is a healthy peer of ag-2")
+	}
+	if hasHealthyPeer(ag, "ag-1") {
+		t.Error("neither the primary nor an unhealthy secondary counts as a healthy peer")
+	}
+}
+
 func TestReseatDue(t *testing.T) {
 	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "ns"}}
 	r, now := &SQLServerAvailabilityGroupReconciler{}, time.Now()

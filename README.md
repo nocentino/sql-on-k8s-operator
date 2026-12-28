@@ -222,7 +222,7 @@ When the primary pod crashes or is force-deleted (`--grace-period=0`), the preSt
 3. The new primary begins serving requests. The listener Service selector is updated.
 4. The killed pod restarts and re-joins the AG in `RESOLVING` state. The operator issues `SET (ROLE = SECONDARY)` to transition it. A **primary guard** ensures the operator never re-seats the pod recorded as the current primary — after a planned failover, the outgoing primary's DMVs can briefly report the new primary as a RESOLVING secondary, and re-seating it would wreck the AG.
 5. If `SET (ROLE = SECONDARY)` fails with Msg 41104 (stale AG resource state), the operator escalates:
-   - **If the pod still reports PRIMARY locally** (split-brain after planned failover): issue `ALTER AG OFFLINE` to reset from PRIMARY → RESOLVING.
+   - **If the pod reports PRIMARY locally**: compare the AG sequence numbers of all replicas, and issue `ALTER AG OFFLINE` only on a primary that is older than another one.
    - **If the pod is in RESOLVING** (unplanned failover): after 15 s, issue `ALTER AG OFFLINE` + bilateral HADR endpoint restart (restart endpoints on both the stuck replica and the current primary). The mirroring transport caches connection state on both sides — restarting only one side is insufficient.
 6. If the first bilateral restart doesn't resolve it, retry every 90 s.
 
@@ -242,7 +242,7 @@ After any failover, secondaries may lose database synchronization with the new p
 1. If a restart left the databases suspended, resume them. This is usually all a restarted replica needs.
 2. Otherwise re-issue `SET (ROLE = SECONDARY)` to force re-establishment of the database mirroring session. The **primary guard** ensures the operator never re-seats the pod recorded as the current primary — stale DMV data after a planned failover can briefly report the new primary as a NOT SYNCHRONIZING secondary.
 3. If the replica is actively seeding (automatic seeding has not yet delivered all databases), the operator skips re-seating to avoid destabilising the data transfer. If SQL Server restarted during seeding, the seed cannot continue; the operator then drops the incomplete copy and seeds again, see [Restart an interrupted seed](#restart-an-interrupted-seed).
-4. If the replica is still DISCONNECTED after 15 s, restart its HADR endpoint; after 30 s, restart the endpoints on both the secondary and the primary.
+4. If the replica is still DISCONNECTED after 15 s, restart its HADR endpoint; after 30 s, restart the endpoints on both the secondary and the primary. While another secondary is healthy, the primary's endpoint is restarted only after 90 s, because that disconnects the healthy one too and pauses writes.
 5. A replica that is CONNECTED is left alone for 90 s after each re-seat, because SQL Server needs that long to resynchronize and every re-seat starts it over. Endpoint restarts follow only after 180 s and 270 s.
 
 This layered approach handles direct connectivity failures, collateral damage from primary endpoint restarts, and transient DMV inconsistencies after role transitions.
@@ -339,6 +339,8 @@ With `CLUSTER_TYPE = EXTERNAL`, SQL Server leaves it to the cluster manager to s
 | `FAILOVER` on a secondary while the old primary is running | **Yes**, everything the old primary confirms until the operator stops it |
 | `FAILOVER` on a secondary listed in `status.degradedReplicas` | **Yes**, everything it missed. SQL Server may accept the command |
 | `FORCE_FAILOVER_ALLOW_DATA_LOSS`, or promoting an asynchronous replica | **Yes**, everything the replica had not received |
+
+**No setting makes a bare `FAILOVER` safe.** `requiredSynchronizedSecondariesToCommit: 1` does not prevent the loss: with 3 synchronous replicas, the old primary can still get its confirmations from the third one. In one test with that setting, 1,204 confirmed writes were lost. Requiring every secondary closes that gap in theory, and two tests with it lost nothing, but writes then stop whenever any secondary is unavailable. The loss depends on timing and does not happen every time, so a failover that went well once proves nothing. Use the procedure below.
 
 #### Procedure
 

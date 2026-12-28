@@ -311,14 +311,14 @@ func (e *Executor) GetInterruptedSeed(ctx context.Context, namespace, podName, c
 
 func parseInterruptedSeed(stdout string) (string, time.Duration, error) {
 	for line := range strings.SplitSeq(stdout, "\n") {
-		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "INTERRUPTED|")
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "INTERRUPTED|")
 		if !ok {
 			continue
 		}
 		// A database name may itself contain the separator.
-		if i := strings.LastIndex(rest, "|"); i >= 0 {
-			age, err := strconv.Atoi(rest[i+1:])
-			return rest[:i], time.Duration(age) * time.Second, err
+		if i := strings.LastIndex(value, "|"); i >= 0 {
+			age, err := strconv.Atoi(value[i+1:])
+			return value[:i], time.Duration(age) * time.Second, err
 		}
 	}
 	return "", 0, fmt.Errorf("no seed state in output %q", stdout)

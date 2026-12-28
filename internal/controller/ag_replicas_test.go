@@ -28,7 +28,6 @@ import (
 
 func TestPlanReplicas(t *testing.T) {
 	ag := bootstrapAGFixture(sqlv1alpha1.AGClusterTypeExternal)
-	ag.Spec.AGName = "AG1"
 	sync := sqlutil.ReplicaConfig{AvailabilityMode: "SYNCHRONOUS_COMMIT", AllowConnections: "NO"}
 
 	if got := planReplicas(ag, map[string]sqlutil.ReplicaConfig{"ag-0": sync, "ag-1": sync}); len(got.Add) != 0 || len(got.Modify) != 0 {

@@ -1486,6 +1486,10 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(
 	if !ag.Status.InitializationComplete || ag.Status.PrimaryReplica == "" {
 		return false, nil
 	}
+	// Its preStop hook may be promoting a secondary right now.
+	if r.podIsStopping(ctx, ag.Namespace, ag.Status.PrimaryReplica) {
+		return true, nil
+	}
 	saPassword, err := r.getSAPassword(ctx, ag)
 	if err != nil {
 		return false, err
@@ -1581,6 +1585,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 	log := logf.FromContext(ctx)
 	if !ag.Status.InitializationComplete || ag.Status.PrimaryReplica == "" {
 		return false, nil
+	}
+	if r.podIsStopping(ctx, ag.Namespace, ag.Status.PrimaryReplica) {
+		return true, nil
 	}
 	saPassword, err := r.getSAPassword(ctx, ag)
 	if err != nil {
@@ -1685,6 +1692,8 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			restartAfter, bilateralAfter := 15*time.Second, 30*time.Second
 			if connected[podName] {
 				restartAfter, bilateralAfter = 2*reseatCooldown, 3*reseatCooldown
+			} else if hasHealthyPeer(ag, podName) {
+				bilateralAfter = reseatCooldown
 			}
 			if stuckDur >= bilateralAfter {
 				// Secondary-only restart already tried; bilateral restart is
@@ -1834,9 +1843,9 @@ func (r *SQLServerAvailabilityGroupReconciler) isReverting(
 //
 // Recovery strategy depends on the pod's local AG role:
 //
-//  1. LOCAL ROLE = PRIMARY (split-brain after planned failover):
-//     Issue ALTER AVAILABILITY GROUP … OFFLINE to reset the AG resource state
-//     from PRIMARY → RESOLVING. On the next reconcile SET(ROLE=SECONDARY) succeeds.
+//  1. LOCAL ROLE = PRIMARY:
+//     Leave it alone. It may have been promoted a moment ago; fenceStalePrimaries
+//     compares sequence numbers and takes it offline if it really is stale.
 //
 //  2. LOCAL ROLE = RESOLVING (unplanned failover — pod killed and restarted):
 //     The AG resource manager has stale primary metadata and a latched connection
@@ -1863,18 +1872,9 @@ func (r *SQLServerAvailabilityGroupReconciler) handle41104(
 	firstTime := firstRaw.(time.Time)
 	stuckDuration := now.Sub(firstTime)
 
-	// Check local role: after a planned failover the old primary may still report
-	// PRIMARY locally even though the actual primary has changed.  Running OFFLINE
-	// resets the AG resource from PRIMARY → RESOLVING, allowing a subsequent
-	// SET(ROLE=SECONDARY) to succeed.
 	localRole, roleErr := exec.GetAGRole(ctx, ag.Namespace, podName, containerName, saPassword, ag.Spec.AGName)
 	if roleErr == nil && localRole == agRolePrimary {
-		log.Info("Msg 41104; pod still reports PRIMARY locally — issuing ALTER AG OFFLINE to reset state",
-			"pod", podName, "stuckFor", stuckDuration.Round(time.Second))
-		if _, offErr := exec.ExecSQL(ctx, ag.Namespace, podName, containerName, saPassword,
-			sqlutil.SetAGOfflineSQL(ag.Spec.AGName)); offErr != nil {
-			log.Error(offErr, "Could not take AG OFFLINE on stuck primary", "pod", podName)
-		}
+		log.Info("Msg 41104; pod reports PRIMARY, checking the topology again", "pod", podName)
 		return
 	}
 
@@ -1972,6 +1972,14 @@ func (r *SQLServerAvailabilityGroupReconciler) clearReplicaRecoveryFailed(
 
 // reseatCooldown exceeds the 60-75s SQL Server needs to resynchronize; each re-seat starts that over.
 const reseatCooldown = 90 * time.Second
+
+// hasHealthyPeer reports whether another secondary is healthy. Restarting the primary's endpoint would
+// disconnect that one too and pause writes.
+func hasHealthyPeer(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) bool {
+	return slices.ContainsFunc(ag.Status.ReplicaStatuses, func(s sqlv1alpha1.AGReplicaStatus) bool {
+		return s.Name != podName && s.Role == agRoleSecondary && s.SynchronizationState == agHealthy
+	})
+}
 
 // reattachSecondaries makes the surviving secondaries follow a newly promoted primary at once. It can hold
 // commits until one of them is synchronized, and left alone they take much longer to reconnect.

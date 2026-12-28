@@ -95,7 +95,6 @@ func TestDegradedReplicaIsNeverPromoted(t *testing.T) {
 
 func TestPlanReplicasKeepsDegradedReplicaAsynchronous(t *testing.T) {
 	ag := bootstrapAGFixture(sqlv1alpha1.AGClusterTypeExternal)
-	ag.Spec.AGName = "AG1"
 	ag.Status.DegradedReplicas = []string{"ag-1"}
 	current := map[string]sqlutil.ReplicaConfig{
 		"ag-0": {AvailabilityMode: "SYNCHRONOUS_COMMIT", AllowConnections: "NO"},
