@@ -248,7 +248,7 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 	var hadResolving bool
 	if effectiveClusterType(ag.Spec.ClusterType) != agClusterTypeNone {
 		var rserr error
-		hadResolving, rserr = r.reconcileResolvingReplicas(ctx, ag)
+		hadResolving, rserr = r.reconcileResolvingReplicas(ctx, ag, observations)
 		if rserr != nil {
 			log.Error(rserr, "Could not reconcile RESOLVING replicas; will retry on next poll")
 		}
@@ -1318,6 +1318,40 @@ func (r *SQLServerAvailabilityGroupReconciler) podIsStopping(ctx context.Context
 	return !pod.DeletionTimestamp.IsZero()
 }
 
+// startupGrace covers the readiness probe's initial delay and a few attempts.
+const startupGrace = 90 * time.Second
+
+// startingUp reports whether SQL Server started recently and the pod has not been Ready since.
+func startingUp(pod *corev1.Pod, now time.Time) bool {
+	var started time.Time
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.Name == containerName && c.State.Running != nil {
+			started = c.State.Running.StartedAt.Time
+		}
+	}
+	if started.IsZero() || !pod.DeletionTimestamp.IsZero() || now.Sub(started) >= startupGrace {
+		return false
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status != corev1.ConditionTrue && !c.LastTransitionTime.After(started)
+		}
+	}
+	return false
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) servesAsPrimary(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string,
+) bool {
+	saPassword, err := r.getSAPassword(ctx, ag)
+	if err != nil {
+		return false
+	}
+	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
+	role, err := exec.GetAGRole(ctx, ag.Namespace, podName, containerName, saPassword, ag.Spec.AGName)
+	return err == nil && role == agRolePrimary
+}
+
 // isPodReady returns true if the pod has a Ready condition with status True.
 func isPodReady(pod *corev1.Pod) bool {
 	if pod == nil {
@@ -1436,7 +1470,9 @@ func (r *SQLServerAvailabilityGroupReconciler) selectFailoverTarget(ctx context.
 // When SET(ROLE=SECONDARY) fails with Msg 41104 ("previous error"), the operator
 // issues ALTER AG OFFLINE + bilateral endpoint restart (on both the stuck replica
 // and the current primary) to clear stale transport state and force reconnection.
-func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) (hadAny bool, err error) {
+func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation,
+) (hadAny bool, err error) {
 	log := logf.FromContext(ctx)
 	if !ag.Status.InitializationComplete || ag.Status.PrimaryReplica == "" {
 		return false, nil
@@ -1472,16 +1508,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(ctx co
 		return false, nil
 	}
 
-	agPrefix := ag.Name + "-"
-	for line := range strings.SplitSeq(result.Stdout, "\n") {
-		replicaName := strings.TrimSpace(line)
-		if replicaName == "" || !strings.HasPrefix(replicaName, agPrefix) {
-			continue
-		}
-		podName := replicaName
-
-		// Guard: never re-seat the primary — same rationale as in
-		// reconcileNotSynchronizingReplicas.
+	for _, podName := range resolvingPods(ag, result.Stdout, observations) {
 		if podName == ag.Status.PrimaryReplica {
 			log.Info("Skipping re-seat: pod is the current primary", "pod", podName)
 			continue
@@ -1507,6 +1534,25 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(ctx co
 		}
 	}
 	return hadAny, nil
+}
+
+// resolvingPods merges what the primary reports with what each replica says about itself: the primary
+// keeps showing a replica that was taken offline as a connected SECONDARY.
+func resolvingPods(
+	ag *sqlv1alpha1.SQLServerAvailabilityGroup, primaryView string, observations []replicaObservation,
+) []string {
+	var pods []string
+	for line := range strings.SplitSeq(primaryView, "\n") {
+		if name := strings.TrimSpace(line); strings.HasPrefix(name, ag.Name+"-") {
+			pods = append(pods, name)
+		}
+	}
+	for _, o := range observations {
+		if o.Role == agRoleResolving && !slices.Contains(pods, o.Pod) {
+			pods = append(pods, o.Pod)
+		}
+	}
+	return pods
 }
 
 // reconcileNotSynchronizingReplicas detects SECONDARY replicas whose databases are stuck
@@ -2504,6 +2550,10 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 	}
 
 	// Primary is NotReady (or missing).
+	if podGetErr == nil && startingUp(primaryPod, time.Now()) && r.servesAsPrimary(ctx, ag, primaryPodName) {
+		log.Info("Primary has just started and is not Ready yet; not counting it as failed", "pod", primaryPodName)
+		return ctrl.Result{}, nil
+	}
 	threshold := max(time.Duration(af.FailoverThresholdSeconds)*time.Second, 10*time.Second)
 	now := metav1.Now()
 

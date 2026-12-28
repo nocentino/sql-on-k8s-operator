@@ -27,6 +27,8 @@ import (
 	"time"
 
 	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
+	"github.com/anocentino/sql-on-k8s-operator/internal/sqlutil"
+	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -269,6 +271,44 @@ func TestClearRecoveredReplicas(t *testing.T) {
 	ag.Status.ReplicaStatuses[2].SynchronizationState = agHealthy
 	if !r.clearRecoveredReplicas(ag, nil) {
 		t.Error("allHealthy = false when every replica is HEALTHY")
+	}
+}
+
+func TestStartingUp(t *testing.T) {
+	now := time.Now()
+	pod := func(started, readyChanged time.Duration, ready corev1.ConditionStatus) *corev1.Pod {
+		return &corev1.Pod{Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{Name: containerName, State: corev1.ContainerState{
+				Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-started))}}}},
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: ready,
+				LastTransitionTime: metav1.NewTime(now.Add(-readyChanged))}},
+		}}
+	}
+	for name, tc := range map[string]struct {
+		pod  *corev1.Pod
+		want bool
+	}{
+		"never Ready since it started":       {pod(40*time.Second, 50*time.Second, corev1.ConditionFalse), true},
+		"never Ready, but for too long":      {pod(startupGrace, 2*startupGrace, corev1.ConditionFalse), false},
+		"was Ready and failed":               {pod(80*time.Second, 5*time.Second, corev1.ConditionFalse), false},
+		"Ready":                              {pod(80*time.Second, 5*time.Second, corev1.ConditionTrue), false},
+		"container not running, no statuses": {&corev1.Pod{}, false},
+	} {
+		if got := startingUp(tc.pod, now); got != tc.want {
+			t.Errorf("%s: startingUp() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestResolvingPods(t *testing.T) {
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{ObjectMeta: metav1.ObjectMeta{Name: "ag"}}
+	observations := []replicaObservation{
+		{Pod: "ag-0", Reachable: true, LocalReplicaState: sqlutil.LocalReplicaState{Role: agRoleResolving}},
+		{Pod: "ag-1", Reachable: true, LocalReplicaState: sqlutil.LocalReplicaState{Role: agRolePrimary}},
+		{Pod: "ag-2", Reachable: true, LocalReplicaState: sqlutil.LocalReplicaState{Role: agRoleResolving}},
+	}
+	if got := resolvingPods(ag, "\n---\nag-2\n", observations); !slices.Equal(got, []string{"ag-2", "ag-0"}) {
+		t.Errorf("resolvingPods() = %v, want each resolving replica once", got)
 	}
 }
 
