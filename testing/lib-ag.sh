@@ -120,8 +120,9 @@ spec:
       args:
         - |
           touch /tmp/acked
+          # SIGKILL: sqlcmd ignores SIGTERM while it waits for a server that is gone.
           while true; do
-            id=\$(timeout 8 /opt/mssql-tools18/bin/sqlcmd -S ${listener},${port:-1433} -U sa -C -b -h -1 -W -l 2 -t 5 \
+            id=\$(timeout -s KILL 8 /opt/mssql-tools18/bin/sqlcmd -S ${listener},${port:-1433} -U sa -C -b -h -1 -W -l 2 -t 5 \
               -Q "SET NOCOUNT ON; INSERT [${DB}].dbo.write_check DEFAULT VALUES; SELECT CAST(SCOPE_IDENTITY() AS INT);" 2>/dev/null | head -1 | tr -d '[:space:]')
             [[ "\$id" =~ ^[0-9]+\$ ]] && echo "\$(date +%s.%N) \$id" >> /tmp/acked
           done

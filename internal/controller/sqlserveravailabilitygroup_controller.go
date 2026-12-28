@@ -1986,17 +1986,16 @@ func hasHealthyPeer(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) 
 	})
 }
 
-// reattachTimeout limits how long a failover waits for the first secondary to follow the new primary.
-const reattachTimeout = 25 * time.Second
+const (
+	// reattachTimeout limits how long a failover waits for the first secondary to follow the new primary.
+	reattachTimeout = 40 * time.Second
+	// reconnectAfter exceeds the few seconds a healthy connection needs, but not SQL Server's 10 s connection timeout.
+	reconnectAfter = 8 * time.Second
+)
 
 // followsPrimary reports whether a secondary is synchronized with the current primary.
 func followsPrimary(o replicaObservation) bool {
 	return o.Reachable && o.Role == agRoleSecondary && o.Connected && (o.Health == agHealthy || o.Databases == 0)
-}
-
-// needsReattach excludes replicas that were not synchronized, such as one that is being seeded.
-func needsReattach(o replicaObservation) bool {
-	return o.Reachable && !followsPrimary(o) && (o.Role == agRoleResolving || (o.Role == agRoleSecondary && o.FailoverReady))
 }
 
 // reattachSecondaries makes the secondaries follow a newly promoted primary, which can hold commits until one
@@ -2009,26 +2008,44 @@ func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
 	ctx, cancel := context.WithTimeout(ctx, reattachTimeout)
 	defer cancel()
 	start := time.Now()
+	lastReconnect := start
 	next := map[string]time.Time{}
 	gap := map[string]time.Duration{}
+	asked := map[string]bool{}
 	for ctx.Err() == nil {
 		observations := observeReplicas(ctx, ag, exec, saPassword)
+		var disconnected []string
 		for i, o := range observations {
-			if followsPrimary(o) && effectiveReplica(ag, i).AvailabilityMode == sqlv1alpha1.SynchronousCommit {
-				log.Info("A secondary follows the new primary", "pod", o.Pod, "after", time.Since(start).Round(100*time.Millisecond))
+			if o.Pod == ag.Status.PrimaryReplica || !o.Reachable {
+				continue
+			}
+			// Until it was asked once, a secondary may still report its state with the old primary.
+			if asked[o.Pod] && followsPrimary(o) && effectiveReplica(ag, i).AvailabilityMode == sqlv1alpha1.SynchronousCommit {
+				log.Info("A secondary follows the new primary", "pod", o.Pod, "after", time.Since(start).Round(100*time.Millisecond).String())
 				return
 			}
+			if !o.Connected {
+				disconnected = append(disconnected, o.Pod)
+			}
+		}
+		if len(disconnected) > 0 && time.Since(lastReconnect) >= reconnectAfter {
+			log.Info("No secondary follows the new primary; restarting the endpoints", "primary", ag.Status.PrimaryReplica, "disconnected", disconnected)
+			restartEndpoints(ctx, ag, exec, saPassword, append(disconnected, ag.Status.PrimaryReplica))
+			lastReconnect = time.Now()
+			clear(next)
+			clear(gap)
 		}
 		for _, o := range observations {
-			if o.Pod == ag.Status.PrimaryReplica || !needsReattach(o) || time.Now().Before(next[o.Pod]) ||
-				r.isReverting(ctx, ag, exec, saPassword, o.Pod) {
+			if o.Pod == ag.Status.PrimaryReplica || !o.Reachable || time.Now().Before(next[o.Pod]) || (asked[o.Pod] && followsPrimary(o)) ||
+				r.isReverting(ctx, ag, exec, saPassword, o.Pod) || len(r.activeAutomaticSeeding(ctx, ag, exec, saPassword, o.Pod)) > 0 {
 				continue
 			}
 			_, err := exec.ExecSQL(ctx, ag.Namespace, o.Pod, containerName, saPassword, sqlutil.SetRoleToSecondarySQL(ag.Spec.AGName))
-			log.Info("Asked a replica to follow the new primary", "pod", o.Pod, "role", o.Role, "err", err)
+			log.Info("Asked a replica to follow the new primary", "pod", o.Pod, "role", o.Role, "connected", o.Connected, "accepted", err == nil)
 			gap[o.Pod] = max(2*gap[o.Pod], 2*time.Second)
 			next[o.Pod] = time.Now().Add(gap[o.Pod])
 			if err == nil {
+				asked[o.Pod] = true
 				r.reseatFirstFailureTime.Store(lastReseatKey(ag, o.Pod), time.Now())
 			}
 		}
@@ -2038,6 +2055,20 @@ func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
 		}
 	}
 	log.Info("No secondary follows the new primary yet; will retry", "primary", ag.Status.PrimaryReplica)
+}
+
+func restartEndpoints(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword string, pods []string,
+) {
+	var wg sync.WaitGroup
+	for _, pod := range pods {
+		wg.Go(func() {
+			if _, err := exec.ExecSQL(ctx, ag.Namespace, pod, containerName, saPassword, sqlutil.RestartHADREndpointSQL()); err != nil {
+				logf.FromContext(ctx).Error(err, "Could not restart HADR endpoint", "pod", pod)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func lastReseatKey(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) string {

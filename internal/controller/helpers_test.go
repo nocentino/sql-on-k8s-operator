@@ -330,28 +330,26 @@ func TestCopyCameFromSeed(t *testing.T) {
 	}
 }
 
-func TestNeedsReattach(t *testing.T) {
+func TestFollowsPrimary(t *testing.T) {
 	healthy := observed("ag-1", agRoleSecondary, 1, true, true)
 	healthy.Health, healthy.Databases = agHealthy, 1
-	behind := healthy
+	behind, disconnected := healthy, healthy
 	behind.Health = "NOT_HEALTHY"
-	seeding := behind
-	seeding.FailoverReady = false
-	restarted := observed("ag-0", agRoleResolving, 1, true, false)
+	disconnected.Connected = false
 	for name, tc := range map[string]struct {
 		o    replicaObservation
 		want bool
 	}{
-		"synchronized":                    {healthy, false},
-		"lost the old primary":            {behind, true},
-		"was never synchronized":          {seeding, false},
-		"former primary after a restart":  {restarted, true},
+		"synchronized":                    {healthy, true},
+		"connected but behind":            {behind, false},
+		"disconnected":                    {disconnected, false},
+		"former primary after a restart":  {observed("ag-0", agRoleResolving, 1, true, false), false},
 		"new primary":                     {observed("ag-2", agRolePrimary, 2, true, true), false},
 		"unreachable":                     {replicaObservation{Pod: "ag-1"}, false},
-		"connected, AG without databases": {observed("ag-1", agRoleSecondary, 1, true, true), false},
+		"connected, AG without databases": {observed("ag-1", agRoleSecondary, 1, true, true), true},
 	} {
-		if got := needsReattach(tc.o); got != tc.want {
-			t.Errorf("%s: needsReattach() = %v, want %v", name, got, tc.want)
+		if got := followsPrimary(tc.o); got != tc.want {
+			t.Errorf("%s: followsPrimary() = %v, want %v", name, got, tc.want)
 		}
 	}
 }
