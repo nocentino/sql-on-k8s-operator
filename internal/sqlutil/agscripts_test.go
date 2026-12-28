@@ -149,6 +149,16 @@ func TestActiveAutomaticSeedingSQL(t *testing.T) {
 	}
 }
 
+func TestParseServerDiagnostics(t *testing.T) {
+	got := parseServerDiagnostics("\nsystem|1\nresource|2\nquery_processing|3\nio_subsystem|2\n")
+	if want := (ServerDiagnostics{System: true, Resource: true}); got != want {
+		t.Errorf("parseServerDiagnostics() = %+v, want %+v", got, want)
+	}
+	if got := parseServerDiagnostics("io_subsystem|0\n"); !got.IOSubsystem {
+		t.Error("an unknown I/O state must not count as a warning")
+	}
+}
+
 func TestParseInterruptedSeed(t *testing.T) {
 	if db, err := parseInterruptedSeed("\n---\nINTERRUPTED|testdb\n"); db != "testdb" || err != nil {
 		t.Errorf("interrupted seed = %q, %v", db, err)

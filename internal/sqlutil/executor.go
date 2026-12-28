@@ -189,12 +189,16 @@ WHERE  component_name IN ('system', 'resource', 'query_processing', 'io_subsyste
 		return ServerDiagnostics{}, err
 	}
 
-	// sp_server_diagnostics state values: 1=clean, 2=warning, 3=error.
-	const stateError = 3
+	return parseServerDiagnostics(res.Stdout), nil
+}
 
-	// All components default to healthy; only flip to false when state = 3.
+func parseServerDiagnostics(stdout string) ServerDiagnostics {
+	// sp_server_diagnostics state values: 0=unknown, 1=clean, 2=warning, 3=error.
+	const stateWarning, stateError = 2, 3
+
+	// Components that are missing from the output count as healthy.
 	diag := ServerDiagnostics{System: true, Resource: true, QueryProcessing: true, IOSubsystem: true}
-	for line := range strings.SplitSeq(res.Stdout, "\n") {
+	for line := range strings.SplitSeq(stdout, "\n") {
 		line = strings.TrimSpace(line)
 		parts := strings.SplitN(line, "|", 2)
 		if len(parts) != 2 {
@@ -213,10 +217,10 @@ WHERE  component_name IN ('system', 'resource', 'query_processing', 'io_subsyste
 		case "query_processing":
 			diag.QueryProcessing = state != stateError
 		case "io_subsystem":
-			diag.IOSubsystem = state != stateError
+			diag.IOSubsystem = state < stateWarning
 		}
 	}
-	return diag, nil
+	return diag
 }
 
 // IsReady returns true when a SELECT 1 query succeeds, indicating SQL Server is up.

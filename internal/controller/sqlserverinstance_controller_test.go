@@ -216,6 +216,27 @@ var _ = Describe("SQLServerInstance Controller", func() {
 		Expect(c.ReadinessProbe.Exec.Command).To(ContainElement(instanceProbeScript))
 	})
 
+	It("reports Upgrading until the StatefulSet has replaced the pod", func() {
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+
+		phaseAt := func(current, update string) string {
+			sts.Status.Replicas, sts.Status.ReadyReplicas = 1, 1
+			sts.Status.CurrentRevision, sts.Status.UpdateRevision = current, update
+			Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			instance := &sqlv1alpha1.SQLServerInstance{}
+			Expect(k8sClient.Get(ctx, nn, instance)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+			return instance.Status.Phase
+		}
+		Expect(phaseAt("rev-1", "rev-2")).To(Equal(sqlv1alpha1.PhaseUpgrading))
+		Expect(phaseAt("rev-2", "rev-2")).To(Equal(sqlv1alpha1.PhaseRunning))
+	})
+
 	It("creates a StatefulSet with a PVC template for mssql-data", func() {
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
 		Expect(err).NotTo(HaveOccurred())

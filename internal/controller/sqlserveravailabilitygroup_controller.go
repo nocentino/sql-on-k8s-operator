@@ -1008,7 +1008,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 	primary, ambiguous := resolvePrimary(observations)
 	foundPrimary := primary != ""
 	if foundPrimary {
-		ag.Status.PrimaryReplica = primary
+		setPrimary(ag, primary)
 	}
 	for _, o := range observations {
 		podName, role := o.Pod, o.Role
@@ -1057,7 +1057,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 			if replicaRoles[podName] == "" { // GetAGRole failed → pod unreachable
 				log.Info("Correcting stale primary: recorded primary is SECONDARY, guessed primary from first unreachable pod",
 					"ag", ag.Spec.AGName, "stale", ag.Status.PrimaryReplica, "guessed", podName, "unreachableCount", unreachableCount)
-				ag.Status.PrimaryReplica = podName
+				setPrimary(ag, podName)
 				break
 			}
 		}
@@ -1316,6 +1316,14 @@ func (r *SQLServerAvailabilityGroupReconciler) podIsStopping(ctx context.Context
 		return errors.IsNotFound(err)
 	}
 	return !pod.DeletionTimestamp.IsZero()
+}
+
+// setPrimary records the primary and forgets the failed health checks of the previous one.
+func setPrimary(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) {
+	if ag.Status.PrimaryReplica != podName {
+		ag.Status.PrimaryDiagsFailures = 0
+	}
+	ag.Status.PrimaryReplica = podName
 }
 
 // startupGrace covers the readiness probe's initial delay and a few attempts.
@@ -2163,7 +2171,7 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 	if actualPrimary != "" {
 		log.Info("Correcting stale primary record; another pod is PRIMARY",
 			"old", primaryPodName, "new", actualPrimary)
-		ag.Status.PrimaryReplica = actualPrimary
+		setPrimary(ag, actualPrimary)
 		ag.Status.PrimaryNotReadySince = nil
 		clearFailoverBlockedCondition(ag, "PrimaryRecovered")
 		if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
@@ -2227,7 +2235,7 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 	}
 
 	now := metav1.Now()
-	ag.Status.PrimaryReplica = targetPod
+	setPrimary(ag, targetPod)
 	ag.Status.PrimaryNotReadySince = nil
 	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
 	clearFailoverBlockedCondition(ag, "FailoverSucceeded")
@@ -2594,7 +2602,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 	if actualPrimary != "" && actualPrimary != primaryPodName {
 		log.Info("Detected preStop-promoted primary; updating status and skipping automatic failover",
 			"newPrimary", actualPrimary, "formerPrimary", primaryPodName)
-		ag.Status.PrimaryReplica = actualPrimary
+		setPrimary(ag, actualPrimary)
 		ag.Status.PrimaryNotReadySince = nil
 		ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
 		clearFailoverBlockedCondition(ag, "PreStopFailoverDetected")
@@ -2633,7 +2641,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
-	ag.Status.PrimaryReplica = targetPod
+	setPrimary(ag, targetPod)
 	ag.Status.PrimaryNotReadySince = nil
 	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
 	clearFailoverBlockedCondition(ag, "FailoverSucceeded")

@@ -272,26 +272,21 @@ func (r *SQLServerInstanceReconciler) updateStatus(ctx context.Context, instance
 
 	patch := client.MergeFrom(instance.DeepCopy())
 	instance.Status.ReadyReplicas = sts.Status.ReadyReplicas
-	// Reflect the image the live StatefulSet is actually running rather than the
-	// desired spec so operators can distinguish "rollout pending" from "rollout
-	// complete" by comparing Spec.Image vs Status.CurrentImage.
-	var runningImage string
-	if len(sts.Spec.Template.Spec.Containers) > 0 {
-		runningImage = sts.Spec.Template.Spec.Containers[0].Image
-		instance.Status.CurrentImage = runningImage
+	// The template already holds the new image during a rollout, so CurrentImage follows once that is complete.
+	rolling := sts.Status.CurrentRevision != sts.Status.UpdateRevision
+	if len(sts.Spec.Template.Spec.Containers) > 0 && !rolling {
+		instance.Status.CurrentImage = sts.Spec.Template.Spec.Containers[0].Image
 	}
 	instance.Status.ServiceName = instance.Name + "-headless"
 
 	switch {
-	case runningImage != "" && runningImage != instance.Spec.Image:
-		// The STS template has been updated but at least one pod still runs the
-		// old image. Mark the instance as Upgrading until the rollout completes.
+	case rolling:
 		instance.Status.Phase = sqlv1alpha1.PhaseUpgrading
 		setCondition(&instance.Status.Conditions, metav1.Condition{
 			Type:    sqlv1alpha1.ConditionAvailable,
 			Status:  metav1.ConditionFalse,
 			Reason:  "Upgrading",
-			Message: fmt.Sprintf("Rolling from %s to %s", runningImage, instance.Spec.Image),
+			Message: "Restarting SQL Server to apply a changed pod template",
 		}, instance.Generation)
 	case sts.Status.ReadyReplicas > 0:
 		instance.Status.Phase = sqlv1alpha1.PhaseRunning
