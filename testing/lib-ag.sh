@@ -4,7 +4,7 @@
 # Uses the current kubectl context and namespace, like the other scripts.
 
 AG=mssql-ag
-DB=testdb
+DB="${DB:-testdb}"
 OPERATOR_NS=sql-on-k8s-operator-system
 OPERATOR=deployment/sql-on-k8s-operator-controller-manager
 LOGDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/logs"
