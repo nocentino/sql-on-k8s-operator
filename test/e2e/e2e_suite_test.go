@@ -39,6 +39,7 @@ var (
 	managerImage = "sql-on-k8s-operator:latest"
 	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
 	shouldCleanupCertManager = false
+	setupComplete            = false
 )
 
 // TestE2E runs the e2e test suite to validate the solution in a running cluster.
@@ -75,9 +76,13 @@ var _ = BeforeSuite(func() {
 	setupCertManager()
 	deployOperator(managerImage)
 	setupAG()
+	setupComplete = true
 })
 
 var _ = AfterSuite(func() {
+	if !setupComplete {
+		saveArtifacts("Suite setup")
+	}
 	teardownAG()
 	teardownOperator()
 	teardownCertManager()
@@ -140,7 +145,7 @@ func teardownOperator() {
 	_, _ = utils.Run(cmd)
 }
 
-// setupAG creates the AG secret and 3-replica AG CR, then waits for bootstrap to complete.
+// setupAG creates the AG secret, bootstraps a 2-replica AG and then adds the third replica.
 // Called once in BeforeSuite so all AG specs share the same running AG.
 func setupAG() {
 	By("ensuring the AG secret exists")
@@ -148,16 +153,15 @@ func setupAG() {
 		"--from-literal=SA_PASSWORD="+sqlPassword,
 		"-n", agNamespace).Run()
 
-	By("applying the 3-replica AG CR")
-	f, err := os.CreateTemp("", "ag-cr-*.yaml")
-	ExpectWithOffset(1, err).NotTo(HaveOccurred())
-	_, _ = f.WriteString(agCRYAML)
-	f.Close()
-	cmd := exec.Command("kubectl", "apply", "-f", f.Name())
-	_, err = utils.Run(cmd)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to apply AG CR")
+	// An AG left over from an interrupted run already has all replicas, and removing one is rejected.
+	if exec.Command("kubectl", "get", "sqlag", "mssql-ag", "-n", agNamespace).Run() != nil {
+		By("bootstrapping a 2-replica AG (up to 20 minutes)")
+		applyYAML(ag2ReplicaCRYAML)
+		waitForAGBootstrap("mssql-ag", 20*time.Minute)
+	}
 
-	By("waiting for AG bootstrap to complete (up to 20 minutes)")
+	By("adding the third replica")
+	applyYAML(agCRYAML)
 	waitForAGBootstrap("mssql-ag", 20*time.Minute)
 
 	// After the HADR transport is established (initializationComplete=true), SQL Server

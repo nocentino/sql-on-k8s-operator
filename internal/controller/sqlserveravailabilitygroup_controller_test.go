@@ -198,6 +198,20 @@ var _ = Describe("SQLServerAvailabilityGroup Controller", func() {
 		Expect(*sts.Spec.Replicas).To(BeEquivalentTo(2))
 	})
 
+	It("takes over restarts from a StatefulSet created by an older operator", func() {
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType}
+		Expect(k8sClient.Update(ctx, sts)).To(Succeed())
+
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, nn, sts)).To(Succeed())
+		Expect(sts.Spec.UpdateStrategy.Type).To(Equal(appsv1.OnDeleteStatefulSetStrategyType))
+	})
+
 	It("creates a StatefulSet with PodAntiAffinity set", func() {
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
 		Expect(err).NotTo(HaveOccurred())
@@ -240,12 +254,29 @@ var _ = Describe("SQLServerAvailabilityGroup Controller", func() {
 		}, timeout, interval).Should(Succeed())
 
 		Expect(svc.Spec.ClusterIP).To(Equal("None"))
+		Expect(svc.Spec.PublishNotReadyAddresses).To(BeTrue(), "replicas must resolve each other before they are Ready")
 		portNames := map[string]bool{}
 		for _, p := range svc.Spec.Ports {
 			portNames[p.Name] = true
 		}
 		Expect(portNames["mssql"]).To(BeTrue())
 		Expect(portNames["hadr"]).To(BeTrue())
+	})
+
+	It("targets SQL Server's port when the listeners use a custom port", func() {
+		ag.Spec.Listener = &sqlv1alpha1.ListenerSpec{Name: agName + "-listener", Port: 1434}
+		ag.Spec.ReadOnlyListener = &sqlv1alpha1.ListenerSpec{Name: agName + "-listener-ro", Port: 1435}
+		Expect(reconciler.reconcileListenerService(ctx, ag)).To(Succeed())
+		Expect(reconciler.reconcileReadOnlyListenerService(ctx, ag)).To(Succeed())
+
+		for name, port := range map[string]int32{agName + "-listener": 1434, agName + "-listener-ro": 1435} {
+			svc := &corev1.Service{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, svc)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, ctx, svc)
+			Expect(svc.Spec.Ports).To(HaveLen(1))
+			Expect(svc.Spec.Ports[0].Port).To(Equal(port))
+			Expect(svc.Spec.Ports[0].TargetPort.IntValue()).To(Equal(1433))
+		}
 	})
 
 	It("AG mssql.conf does not duplicate sections", func() {

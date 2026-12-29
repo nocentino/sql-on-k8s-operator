@@ -18,12 +18,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 package controller
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
+	"github.com/anocentino/sql-on-k8s-operator/internal/sqlutil"
+	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -124,6 +129,258 @@ func TestClearFailoverBlockedCondition(t *testing.T) {
 	}
 	if cond.Reason != "FailoverSucceeded" {
 		t.Errorf("Reason = %q, want %q", cond.Reason, "FailoverSucceeded")
+	}
+}
+
+func TestInstanceProbeScript(t *testing.T) {
+	const sqlcmdPath = "/opt/mssql-tools18/bin/sqlcmd"
+	tests := []struct {
+		name, stub, port string
+		wantOK           bool
+	}{
+		{"healthy", `echo PROBEOK`, "", true},
+		{"uses the default port", `[ "$2" = "localhost,1433" ] && echo PROBEOK`, "", true},
+		{"uses a custom port", `[ "$2" = "localhost,1500" ] && echo PROBEOK`, "1500", true},
+		{"login timeout on stderr", `echo "ODBC Driver 18: Timeout error [258]" >&2; exit 1`, "", false},
+		{"error text on stdout", `echo "Msg 701, Level 17, State 123"; exit 1`, "", false},
+		{"non-zero exit after the sentinel", `echo PROBEOK; exit 1`, "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := filepath.Join(t.TempDir(), "sqlcmd")
+			if err := os.WriteFile(stub, []byte("#!/bin/bash\n"+tc.stub+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			script := strings.ReplaceAll(instanceProbeScript, sqlcmdPath, stub)
+			cmd := exec.Command("/bin/bash", "-c", script)
+			cmd.Env = append(os.Environ(), "MSSQL_SA_PASSWORD=x", "MSSQL_TCP_PORT="+tc.port)
+			if err := cmd.Run(); (err == nil) != tc.wantOK {
+				t.Errorf("probe error = %v, want success = %v", err, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestPreStopScript(t *testing.T) {
+	const stub = `#!/bin/bash
+while [ $# -gt 0 ]; do case "$1" in -S) server=$2; shift;; -Q) query=$2; shift;; esac; shift; done
+case "$query" in
+  *"SELECT role"*) echo "$STUB_ROLE"; exit 0;;
+  *"TOP 1"*) echo "$STUB_TARGET"; exit 0;;
+  *"HADR SUSPEND"*) action=suspend;;
+  "SELECT 1") action=check;;
+  *OFFLINE*) action=offline;;
+  *FAILOVER*) action=promote;;
+  SHUTDOWN) action=shutdown;;
+esac
+echo "$action@${server%%.*}" >> "$STUB_LOG"
+[ "$action@${server%%.*}" != "$STUB_FAIL" ]
+`
+	tests := []struct {
+		name, role, target, fail, agName string
+		want                             []string
+	}{
+		{name: "secondary is suspended before it shuts down", role: "2", want: []string{"suspend@localhost", "shutdown@localhost"}},
+		{name: "primary without a target only shuts down", role: "1", want: []string{"shutdown@localhost"}},
+		{name: "primary goes offline before the target is promoted", role: "1", target: "ag-1",
+			want: []string{"check@ag-1", "offline@localhost", "promote@ag-1", "shutdown@localhost"}},
+		{name: "unreachable target leaves the primary online", role: "1", target: "ag-1", fail: "check@ag-1",
+			want: []string{"check@ag-1", "shutdown@localhost"}},
+		{name: "rejected failover returns the primary to service", role: "1", target: "ag-1", fail: "promote@ag-1",
+			want: []string{"check@ag-1", "offline@localhost", "promote@ag-1", "promote@localhost", "shutdown@localhost"}},
+		{name: "invalid AG name never reaches T-SQL", role: "1", target: "ag-1", agName: "AG1] OFFLINE; --",
+			want: []string{"shutdown@localhost"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			sqlcmd, logFile := filepath.Join(dir, "sqlcmd"), filepath.Join(dir, "log")
+			if err := os.WriteFile(sqlcmd, []byte(stub), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			agName := tc.agName
+			if agName == "" {
+				agName = "AG1"
+			}
+			cmd := exec.Command("/bin/bash", "-c", strings.ReplaceAll(preStopScript, "/opt/mssql-tools18/bin/sqlcmd", sqlcmd))
+			cmd.Env = append(os.Environ(), "MSSQL_SA_PASSWORD=x", "HOSTNAME=ag-0", "AG_NAME="+agName,
+				"STUB_ROLE="+tc.role, "STUB_TARGET="+tc.target, "STUB_FAIL="+tc.fail, "STUB_LOG="+logFile)
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("preStop must always succeed: %v", err)
+			}
+			out, err := os.ReadFile(logFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Fields(string(out)); !slices.Equal(got, tc.want) {
+				t.Errorf("actions = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsDataPVCFor(t *testing.T) {
+	tests := []struct {
+		pvc, cr string
+		want    bool
+	}{
+		{"mssql-data-mssql-0", "mssql", true},
+		{"mssql-data-mssql-ag-12", "mssql-ag", true},
+		{"mssql-data-mssql-ag-0", "mssql", false},
+		{"mssql-data-mssql-1-0", "mssql", false},
+		{"mssql-data-mssql-", "mssql", false},
+		{"other-mssql-0", "mssql", false},
+	}
+	for _, tc := range tests {
+		if got := isDataPVCFor(tc.pvc, tc.cr); got != tc.want {
+			t.Errorf("isDataPVCFor(%q, %q) = %v, want %v", tc.pvc, tc.cr, got, tc.want)
+		}
+	}
+}
+
+func TestClearRecoveredReplicas(t *testing.T) {
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "ns"},
+		Status: sqlv1alpha1.SQLServerAvailabilityGroupStatus{
+			ReplicaStatuses: []sqlv1alpha1.AGReplicaStatus{
+				{Name: "ag-0", SynchronizationState: agHealthy},
+				{Name: "ag-1", SynchronizationState: agHealthy},
+				{Name: "ag-2", SynchronizationState: ""},
+			},
+		},
+	}
+	r := &SQLServerAvailabilityGroupReconciler{}
+	for _, pod := range []string{"ag-1", "ag-2"} {
+		r.reseatFirstFailureTime.Store("ns/ag/"+pod+"/notSyncStuck", time.Now())
+		r.recordBilateralRestart(ag, pod)
+	}
+
+	if r.clearRecoveredReplicas(ag, nil) {
+		t.Error("allHealthy = true while ag-2 is unreachable")
+	}
+	if _, ok := r.reseatFirstFailureTime.Load("ns/ag/ag-1/notSyncStuck"); ok {
+		t.Error("stuck timer survived recovery of ag-1")
+	}
+	if _, ok := r.reseatFirstFailureTime.Load(bilateralAttemptsKey(ag, "ag-1")); ok {
+		t.Error("bilateral attempts survived recovery of ag-1")
+	}
+	if _, ok := r.reseatFirstFailureTime.Load(bilateralAttemptsKey(ag, "ag-2")); !ok {
+		t.Error("bilateral attempts were reset for unreachable ag-2")
+	}
+
+	ag.Status.ReplicaStatuses[2].SynchronizationState = agHealthy
+	if !r.clearRecoveredReplicas(ag, nil) {
+		t.Error("allHealthy = false when every replica is HEALTHY")
+	}
+}
+
+func TestStartingUp(t *testing.T) {
+	now := time.Now()
+	pod := func(started, readyChanged time.Duration, ready corev1.ConditionStatus) *corev1.Pod {
+		return &corev1.Pod{Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{Name: containerName, State: corev1.ContainerState{
+				Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-started))}}}},
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: ready,
+				LastTransitionTime: metav1.NewTime(now.Add(-readyChanged))}},
+		}}
+	}
+	for name, tc := range map[string]struct {
+		pod  *corev1.Pod
+		want bool
+	}{
+		"never Ready since it started":       {pod(40*time.Second, 50*time.Second, corev1.ConditionFalse), true},
+		"never Ready, but for too long":      {pod(startupGrace, 2*startupGrace, corev1.ConditionFalse), false},
+		"was Ready and failed":               {pod(80*time.Second, 5*time.Second, corev1.ConditionFalse), false},
+		"Ready":                              {pod(80*time.Second, 5*time.Second, corev1.ConditionTrue), false},
+		"container not running, no statuses": {&corev1.Pod{}, false},
+	} {
+		if got := startingUp(tc.pod, now); got != tc.want {
+			t.Errorf("%s: startingUp() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestResolvingPods(t *testing.T) {
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{ObjectMeta: metav1.ObjectMeta{Name: "ag"}}
+	observations := []replicaObservation{
+		{Pod: "ag-0", Reachable: true, LocalReplicaState: sqlutil.LocalReplicaState{Role: agRoleResolving}},
+		{Pod: "ag-1", Reachable: true, LocalReplicaState: sqlutil.LocalReplicaState{Role: agRolePrimary}},
+		{Pod: "ag-2", Reachable: true, LocalReplicaState: sqlutil.LocalReplicaState{Role: agRoleResolving}},
+	}
+	if got := resolvingPods(ag, "\n---\nag-2\n", observations); !slices.Equal(got, []string{"ag-2", "ag-0"}) {
+		t.Errorf("resolvingPods() = %v, want each resolving replica once", got)
+	}
+}
+
+func TestCopyCameFromSeed(t *testing.T) {
+	copyAge := 10 * time.Minute
+	for name, tc := range map[string]struct {
+		seeds []time.Duration
+		want  bool
+	}{
+		"seed started just before the copy":            {[]time.Duration{copyAge + 2*time.Second}, true},
+		"an older seed started it, a newer one failed": {[]time.Duration{time.Minute, copyAge + time.Second}, true},
+		"seeds only after the copy existed":            {[]time.Duration{time.Minute, 9 * time.Minute}, false},
+		"seed long before the copy":                    {[]time.Duration{copyAge + time.Hour}, false},
+		"primary has no history":                       {nil, false},
+	} {
+		if got := copyCameFromSeed(copyAge, tc.seeds); got != tc.want {
+			t.Errorf("%s: copyCameFromSeed() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestFollowsPrimary(t *testing.T) {
+	healthy := observed("ag-1", agRoleSecondary, 1, true, true)
+	healthy.Health, healthy.Databases = agHealthy, 1
+	behind, disconnected := healthy, healthy
+	behind.Health = "NOT_HEALTHY"
+	disconnected.Connected = false
+	for name, tc := range map[string]struct {
+		o    replicaObservation
+		want bool
+	}{
+		"synchronized":                    {healthy, true},
+		"connected but behind":            {behind, false},
+		"disconnected":                    {disconnected, false},
+		"former primary after a restart":  {observed("ag-0", agRoleResolving, 1, true, false), false},
+		"new primary":                     {observed("ag-2", agRolePrimary, 2, true, true), false},
+		"unreachable":                     {replicaObservation{Pod: "ag-1"}, false},
+		"connected, AG without databases": {observed("ag-1", agRoleSecondary, 1, true, true), true},
+	} {
+		if got := followsPrimary(tc.o); got != tc.want {
+			t.Errorf("%s: followsPrimary() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestHasHealthyPeer(t *testing.T) {
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{}
+	ag.Status.ReplicaStatuses = []sqlv1alpha1.AGReplicaStatus{
+		{Name: "ag-0", Role: agRolePrimary, SynchronizationState: agHealthy},
+		{Name: "ag-1", Role: agRoleSecondary, SynchronizationState: agHealthy},
+		{Name: "ag-2", Role: agRoleSecondary, SynchronizationState: "NOT_HEALTHY"},
+	}
+	if !hasHealthyPeer(ag, "ag-2") {
+		t.Error("ag-1 is a healthy peer of ag-2")
+	}
+	if hasHealthyPeer(ag, "ag-1") {
+		t.Error("neither the primary nor an unhealthy secondary counts as a healthy peer")
+	}
+}
+
+func TestReseatDue(t *testing.T) {
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "ns"}}
+	r, now := &SQLServerAvailabilityGroupReconciler{}, time.Now()
+	if !r.reseatDue(ag, "ag-1", now) {
+		t.Error("the first re-seat must not wait")
+	}
+	r.reseatFirstFailureTime.Store(lastReseatKey(ag, "ag-1"), now)
+	if r.reseatDue(ag, "ag-1", now.Add(reseatCooldown-time.Second)) {
+		t.Error("a re-seat during the cooldown would restart the resynchronization")
+	}
+	if !r.reseatDue(ag, "ag-1", now.Add(reseatCooldown)) {
+		t.Error("a replica that is still stuck after the cooldown must be re-seated")
 	}
 }
 

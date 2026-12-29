@@ -97,6 +97,15 @@ var _ = Describe("SQLServerAvailabilityGroup Webhook", func() {
 			_, err := validator.ValidateCreate(ctx, obj)
 			Expect(err).To(HaveOccurred())
 		})
+		It("accepts custom environment variables but not operator-managed ones", func() {
+			obj.Spec.Timezone = "Europe/Berlin"
+			obj.Spec.AdditionalEnvVars = []corev1.EnvVar{{Name: "MSSQL_LCID", Value: "1031"}}
+			_, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+			obj.Spec.AdditionalEnvVars[0].Name = "MSSQL_SA_PASSWORD"
+			_, err = validator.ValidateCreate(ctx, obj)
+			Expect(err).To(MatchError(ContainSubstring("managed by the operator")))
+		})
 		It("does not count asynchronous replicas toward requiredSynchronizedSecondariesToCommit", func() {
 			obj.Spec.Replicas[2].AvailabilityMode = sqlv1alpha1.AsynchronousCommit
 			n := int32(2) // only 2 sync replicas -> max 1
@@ -122,6 +131,19 @@ var _ = Describe("SQLServerAvailabilityGroup Webhook", func() {
 		})
 		It("rejects replica removal", func() {
 			obj.Spec.Replicas = obj.Spec.Replicas[:2]
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+		})
+		It("accepts new replicas only at the end", func() {
+			obj.Spec.Replicas = append(obj.Spec.Replicas, sqlv1alpha1.AGReplicaSpec{Name: "r3"})
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+			obj.Spec.Replicas[0], obj.Spec.Replicas[3] = obj.Spec.Replicas[3], obj.Spec.Replicas[0]
+			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(MatchError(ContainSubstring("must keep its position")))
+		})
+		It("rejects endpointPort change", func() {
+			obj.Spec.EndpointPort = 5023
 			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
 			Expect(err).To(HaveOccurred())
 		})

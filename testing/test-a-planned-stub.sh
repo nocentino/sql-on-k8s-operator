@@ -122,6 +122,8 @@ for i in 0 1 2; do
 
     fo_start=$(date -u +%s)
     note=""
+    # Otherwise the old primary keeps confirming writes that the new one never receives.
+    sqlcmd_pod "$SRC" "ALTER AVAILABILITY GROUP [AG1] OFFLINE;"
     fo_out=$(kubectl exec "$TGT" -- /opt/mssql-tools18/bin/sqlcmd \
         -S localhost,1433 -U sa -P "$SA" -No -C -Q \
         "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes'; ALTER AVAILABILITY GROUP [AG1] FAILOVER;" 2>&1)

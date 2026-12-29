@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -105,21 +106,25 @@ func (v *SQLServerAvailabilityGroupCustomValidator) ValidateUpdate(ctx context.C
 		errs = append(errs, field.Forbidden(field.NewPath("spec", "storage", "accessModes"),
 			"accessModes is immutable after creation"))
 	}
+	if oldS.EndpointPort != newS.EndpointPort {
+		errs = append(errs, field.Forbidden(field.NewPath("spec", "endpointPort"),
+			"endpointPort is immutable after creation"))
+	}
 	// Replica removal needs explicit scale-down handling (drop from AG, remove
 	// endpoint grants, optionally delete PVC). Reject via webhook so users do
 	// not silently lose a replica the reconciler would leave orphaned.
-	oldNames := make(map[string]struct{}, len(oldS.Replicas))
-	for _, r := range oldS.Replicas {
-		oldNames[r.Name] = struct{}{}
-	}
 	newNames := make(map[string]struct{}, len(newS.Replicas))
 	for _, r := range newS.Replicas {
 		newNames[r.Name] = struct{}{}
 	}
-	for name := range oldNames {
-		if _, ok := newNames[name]; !ok {
+	for i, r := range oldS.Replicas {
+		if _, ok := newNames[r.Name]; !ok {
 			errs = append(errs, field.Forbidden(field.NewPath("spec", "replicas"),
-				"removing replicas is not supported; replica "+name+" must be left in place"))
+				"removing replicas is not supported; replica "+r.Name+" must be left in place"))
+		} else if i >= len(newS.Replicas) || newS.Replicas[i].Name != r.Name {
+			// Settings belong to pods by position, so a new order would swap them between pods.
+			errs = append(errs, field.Forbidden(field.NewPath("spec", "replicas"),
+				"replica "+r.Name+" must keep its position; add new replicas at the end"))
 		}
 	}
 	if len(errs) == 0 {
@@ -177,6 +182,13 @@ func validateAGSpec(obj *sqlv1alpha1.SQLServerAvailabilityGroup) field.ErrorList
 		errs = append(errs, field.Invalid(
 			field.NewPath("spec", "listener", "port"), obj.Spec.Listener.Port,
 			"port must be in range 1-65535"))
+	}
+	for i, e := range obj.Spec.AdditionalEnvVars {
+		if slices.Contains(sqlv1alpha1.AGManagedEnvVars, e.Name) {
+			errs = append(errs, field.Forbidden(
+				field.NewPath("spec", "additionalEnvVars").Index(i).Child("name"),
+				e.Name+" is managed by the operator"))
+		}
 	}
 	if obj.Spec.SAPasswordSecretRef.Name == "" {
 		errs = append(errs, field.Required(field.NewPath("spec", "saPasswordSecretRef", "name"),

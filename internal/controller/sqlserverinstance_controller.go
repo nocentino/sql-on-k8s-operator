@@ -46,17 +46,15 @@ type SQLServerInstanceReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=core,resources=persistentvolumes,verbs=get;list;watch;patch
-// +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
-// +kubebuilder:rbac:groups=core,resources=pods/exec,verbs=create
 
 // Reconcile drives the desired state of a SQLServerInstance.
 func (r *SQLServerInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -179,8 +177,11 @@ func (r *SQLServerInstanceReconciler) reconcileStatefulSet(ctx context.Context, 
 	sts.Spec.Template.Spec.Containers[0].Resources = desired.Spec.Template.Spec.Containers[0].Resources
 	sts.Spec.Template.Spec.Containers[0].Env = desired.Spec.Template.Spec.Containers[0].Env
 	sts.Spec.Template.Spec.Containers[0].Ports = desired.Spec.Template.Spec.Containers[0].Ports
+	sts.Spec.Template.Spec.Containers[0].LivenessProbe = desired.Spec.Template.Spec.Containers[0].LivenessProbe
+	sts.Spec.Template.Spec.Containers[0].ReadinessProbe = desired.Spec.Template.Spec.Containers[0].ReadinessProbe
 	sts.Spec.Template.Spec.NodeSelector = desired.Spec.Template.Spec.NodeSelector
 	sts.Spec.Template.Spec.Tolerations = desired.Spec.Template.Spec.Tolerations
+	syncConfigHash(&sts.Spec.Template, desired.Spec.Template)
 	return r.Update(ctx, sts)
 }
 
@@ -271,26 +272,21 @@ func (r *SQLServerInstanceReconciler) updateStatus(ctx context.Context, instance
 
 	patch := client.MergeFrom(instance.DeepCopy())
 	instance.Status.ReadyReplicas = sts.Status.ReadyReplicas
-	// Reflect the image the live StatefulSet is actually running rather than the
-	// desired spec so operators can distinguish "rollout pending" from "rollout
-	// complete" by comparing Spec.Image vs Status.CurrentImage.
-	var runningImage string
-	if len(sts.Spec.Template.Spec.Containers) > 0 {
-		runningImage = sts.Spec.Template.Spec.Containers[0].Image
-		instance.Status.CurrentImage = runningImage
+	// The template already holds the new image during a rollout, so CurrentImage follows once that is complete.
+	rolling := sts.Status.CurrentRevision != sts.Status.UpdateRevision
+	if len(sts.Spec.Template.Spec.Containers) > 0 && !rolling {
+		instance.Status.CurrentImage = sts.Spec.Template.Spec.Containers[0].Image
 	}
 	instance.Status.ServiceName = instance.Name + "-headless"
 
 	switch {
-	case runningImage != "" && runningImage != instance.Spec.Image:
-		// The STS template has been updated but at least one pod still runs the
-		// old image. Mark the instance as Upgrading until the rollout completes.
+	case rolling:
 		instance.Status.Phase = sqlv1alpha1.PhaseUpgrading
 		setCondition(&instance.Status.Conditions, metav1.Condition{
 			Type:    sqlv1alpha1.ConditionAvailable,
 			Status:  metav1.ConditionFalse,
 			Reason:  "Upgrading",
-			Message: fmt.Sprintf("Rolling from %s to %s", runningImage, instance.Spec.Image),
+			Message: "Restarting SQL Server to apply a changed pod template",
 		}, instance.Generation)
 	case sts.Status.ReadyReplicas > 0:
 		instance.Status.Phase = sqlv1alpha1.PhaseRunning
@@ -312,6 +308,9 @@ func (r *SQLServerInstanceReconciler) updateStatus(ctx context.Context, instance
 
 	return r.Status().Patch(ctx, instance, patch)
 }
+
+// instanceProbeScript is probeScript for instances, which may listen on a custom spec.port.
+const instanceProbeScript = `set -o pipefail; SQLCMDPASSWORD="${MSSQL_SA_PASSWORD}" /opt/mssql-tools18/bin/sqlcmd -S "localhost,${MSSQL_TCP_PORT:-1433}" -U sa -C -b -l 5 -t 5 -Q "SET NOCOUNT ON; SELECT 'PROBEOK'" 2>/dev/null | grep -q '^PROBEOK$'`
 
 // buildStatefulSet constructs the desired StatefulSet for a SQLServerInstance.
 func (r *SQLServerInstanceReconciler) buildStatefulSet(instance *sqlv1alpha1.SQLServerInstance) *appsv1.StatefulSet {
@@ -387,7 +386,8 @@ func (r *SQLServerInstanceReconciler) buildStatefulSet(instance *sqlv1alpha1.SQL
 			},
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: map[string]string{
+					configHashAnnotation: configHash(buildMSSQLConf(instance.Spec.MSSQLConf))}},
 				Spec: corev1.PodSpec{
 					// fsGroup 10001 is the mssql group; required so the SQL Server
 					// process can read/write data files on the mounted PVC volume.
@@ -413,30 +413,24 @@ func (r *SQLServerInstanceReconciler) buildStatefulSet(instance *sqlv1alpha1.SQL
 							LivenessProbe: &corev1.Probe{
 								ProbeHandler: corev1.ProbeHandler{
 									Exec: &corev1.ExecAction{
-										Command: []string{
-											"/bin/bash", "-c",
-											`/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -Q "SELECT 1" -C -b 2>&1 | grep -q "1"`,
-										},
+										Command: []string{"/bin/bash", "-c", instanceProbeScript},
 									},
 								},
 								InitialDelaySeconds: 60,
 								PeriodSeconds:       30,
 								FailureThreshold:    5,
-								TimeoutSeconds:      10,
+								TimeoutSeconds:      15,
 							},
 							ReadinessProbe: &corev1.Probe{
 								ProbeHandler: corev1.ProbeHandler{
 									Exec: &corev1.ExecAction{
-										Command: []string{
-											"/bin/bash", "-c",
-											`/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -Q "SELECT 1" -C -b 2>&1 | grep -q "1"`,
-										},
+										Command: []string{"/bin/bash", "-c", instanceProbeScript},
 									},
 								},
 								InitialDelaySeconds: 30,
 								PeriodSeconds:       10,
 								FailureThreshold:    3,
-								TimeoutSeconds:      5,
+								TimeoutSeconds:      10,
 							},
 						},
 					},
@@ -533,6 +527,10 @@ func (r *SQLServerInstanceReconciler) buildClusterIPService(instance *sqlv1alpha
 // output would otherwise trigger unnecessary ConfigMap Update calls on every
 // reconcile because Go map iteration order changes between runs.
 func buildMSSQLConf(conf map[string]string) string {
+	// SQL Server does not start with a file that has no section.
+	if len(conf) == 0 {
+		return "[network]\n"
+	}
 	sections := map[string][]string{}
 	var toplevel []string
 
@@ -663,10 +661,9 @@ func (r *SQLServerInstanceReconciler) reconcilePVCReclaimPolicy(ctx context.Cont
 		return fmt.Errorf("could not list PVCs: %w", err)
 	}
 
-	namePrefix := "mssql-data-" + instance.Name + "-"
 	for i := range pvcList.Items {
 		pvc := &pvcList.Items[i]
-		if !strings.HasPrefix(pvc.Name, namePrefix) {
+		if !isDataPVCFor(pvc.Name, instance.Name) {
 			continue
 		}
 		if pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
@@ -692,8 +689,8 @@ func (r *SQLServerInstanceReconciler) reconcilePVCReclaimPolicy(ctx context.Cont
 // reconcilePVCSize grows the instance's data PVC in place when spec.storage.dataVolumeSize
 // exceeds the PVC's current request. Only increases are ever applied — Kubernetes cannot
 // shrink a bound PVC, and the validating webhook already rejects a spec decrease; this
-// reconciler-side check is defense in depth since the webhook is not enabled by the
-// bundled dist/install.yaml (see README).
+// reconciler-side check is defense in depth since the webhook can be disabled
+// (see README).
 //
 // The StatefulSet's volumeClaimTemplates entry is intentionally left untouched: that field
 // is immutable on a live StatefulSet. The CR spec is the source of truth for the existing
@@ -712,12 +709,11 @@ func (r *SQLServerInstanceReconciler) reconcilePVCSize(ctx context.Context, inst
 		return fmt.Errorf("could not list PVCs: %w", err)
 	}
 
-	namePrefix := "mssql-data-" + instance.Name + "-"
 	resizing := false
 	var blockedReason string
 	for i := range pvcList.Items {
 		pvc := &pvcList.Items[i]
-		if !strings.HasPrefix(pvc.Name, namePrefix) {
+		if !isDataPVCFor(pvc.Name, instance.Name) {
 			continue
 		}
 		current := pvc.Spec.Resources.Requests[corev1.ResourceStorage]

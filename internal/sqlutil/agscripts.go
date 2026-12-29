@@ -111,10 +111,7 @@ func RemoveReplicaSQL(agName, replicaName string) string {
 
 // AddReplicaSQL returns T-SQL to add a replica back to the AG (run on the primary).
 func AddReplicaSQL(agName string, replica AGReplicaInput, endpointPort int32, clusterType string) string {
-	availMode := "SYNCHRONOUS_COMMIT"
-	if replica.AvailabilityMode == "AsynchronousCommit" {
-		availMode = "ASYNCHRONOUS_COMMIT"
-	}
+	availMode := replica.Config().AvailabilityMode
 	failoverMode := "MANUAL"
 	if clusterType != clusterTypeNone {
 		failoverMode = "EXTERNAL"
@@ -212,8 +209,8 @@ WHERE ag.name = '%s'
   AND rs.role_desc = 'RESOLVING';`, escapeSQLString(agName))
 }
 
-// NotSynchronizingReplicasSQL returns a query that lists the replica_server_name
-// of every non-local SECONDARY replica that has at least one database in
+// NotSynchronizingReplicasSQL returns a query that lists "<replica>|<connected_state>"
+// for every non-local SECONDARY replica that has at least one database in
 // NOT SYNCHRONIZING state, as seen from the primary.
 //
 // With CLUSTER_TYPE = EXTERNAL, after a planned or unplanned failover the
@@ -222,7 +219,7 @@ WHERE ag.name = '%s'
 // replicas forces them to re-establish the database mirroring session.
 func NotSynchronizingReplicasSQL(agName string) string {
 	return fmt.Sprintf(`SET NOCOUNT ON;
-SELECT DISTINCT ar.replica_server_name
+SELECT DISTINCT ar.replica_server_name + '|' + ISNULL(rs.connected_state_desc, '')
 FROM sys.availability_groups ag
 JOIN sys.availability_replicas ar ON ag.group_id = ar.group_id
 JOIN sys.dm_hadr_availability_replica_states rs ON ar.replica_id = rs.replica_id
@@ -314,13 +311,46 @@ type AGReplicaInput struct {
 	ReadableSecondary bool // when true, sets SECONDARY_ROLE(ALLOW_CONNECTIONS = ALL)
 }
 
-// AGExistsSQL returns a query whose result is 1 if the named AG exists, 0 otherwise.
-// Caller should check existence in Go before calling CreateAGSQL because
-// CREATE AVAILABILITY GROUP cannot be wrapped in a BEGIN...END control-flow block.
-func AGExistsSQL(agName string) string {
-	return fmt.Sprintf(
-		"SET NOCOUNT ON; SELECT COUNT(*) FROM sys.availability_groups WHERE name = '%s'",
-		escapeSQLString(agName))
+// ReplicaConfig holds the replica settings that can change on a running AG, as SQL Server reports them.
+type ReplicaConfig struct {
+	AvailabilityMode string
+	AllowConnections string
+	Connected        bool // as seen by the primary; not a setting
+}
+
+// Config returns the settings SQL Server should report for this replica.
+func (r AGReplicaInput) Config() ReplicaConfig {
+	config := ReplicaConfig{AvailabilityMode: "SYNCHRONOUS_COMMIT", AllowConnections: "NO"}
+	if r.AvailabilityMode == "AsynchronousCommit" {
+		config.AvailabilityMode = "ASYNCHRONOUS_COMMIT"
+	}
+	if r.ReadableSecondary {
+		config.AllowConnections = "ALL"
+	}
+	return config
+}
+
+// ReplicaConfigSQL returns one "CONFIG|replica|availability mode|allowed connections" row per replica.
+func ReplicaConfigSQL(agName string) string {
+	return fmt.Sprintf(`SET NOCOUNT ON;
+SELECT 'CONFIG|' + ar.replica_server_name + '|' + ar.availability_mode_desc + '|' + ar.secondary_role_allow_connections_desc
+    + '|' + ISNULL(rs.connected_state_desc, '')
+FROM sys.availability_replicas ar
+JOIN sys.availability_groups ag ON ar.group_id = ag.group_id
+LEFT JOIN sys.dm_hadr_availability_replica_states rs ON rs.replica_id = ar.replica_id
+WHERE ag.name = '%s';`, escapeSQLString(agName))
+}
+
+// SetReplicaAvailabilityModeSQL changes a replica's commit mode (run on the primary).
+func SetReplicaAvailabilityModeSQL(agName, replicaName, mode string) string {
+	return fmt.Sprintf("ALTER AVAILABILITY GROUP %s MODIFY REPLICA ON N'%s' WITH (AVAILABILITY_MODE = %s);",
+		sanitizeIdentifier(agName), escapeSQLString(replicaName), mode)
+}
+
+// SetReplicaAllowConnectionsSQL changes whether a secondary accepts reads (run on the primary).
+func SetReplicaAllowConnectionsSQL(agName, replicaName, allow string) string {
+	return fmt.Sprintf("ALTER AVAILABILITY GROUP %s MODIFY REPLICA ON N'%s' WITH (SECONDARY_ROLE (ALLOW_CONNECTIONS = %s));",
+		sanitizeIdentifier(agName), escapeSQLString(replicaName), allow)
 }
 
 // SecondaryCountSQL returns a query that counts the number of replicas that are
@@ -345,7 +375,7 @@ WHERE ag.name = '%s' AND rs.role_desc = 'SECONDARY' AND rs.connected_state_desc 
 // CreateAGSQL generates the T-SQL CREATE AVAILABILITY GROUP statement for the primary.
 // REPLICA ON N'<PodName>' uses @@SERVERNAME (short hostname); ENDPOINT_URL uses the FQDN.
 // NOTE: CREATE AVAILABILITY GROUP cannot appear inside a BEGIN...END block in SQL Server;
-// callers must guard idempotency using AGExistsSQL before invoking this.
+// callers must make sure the AG does not exist before running this.
 func CreateAGSQL(agName, clusterType string, replicas []AGReplicaInput, endpointPort int32) string {
 	if clusterType == "" {
 		clusterType = clusterTypeNone
@@ -353,10 +383,7 @@ func CreateAGSQL(agName, clusterType string, replicas []AGReplicaInput, endpoint
 
 	var replicaDefs strings.Builder
 	for i, r := range replicas {
-		availMode := "SYNCHRONOUS_COMMIT"
-		if r.AvailabilityMode == "AsynchronousCommit" {
-			availMode = "ASYNCHRONOUS_COMMIT"
-		}
+		availMode := r.Config().AvailabilityMode
 		// With CLUSTER_TYPE = EXTERNAL, SQL Server requires FAILOVER_MODE = EXTERNAL on
 		// every replica (Msg 47102 is returned if any replica uses FAILOVER_MODE = MANUAL).
 		// With CLUSTER_TYPE = NONE, the only valid value is MANUAL.
@@ -418,28 +445,109 @@ BEGIN
 END`, escapeSQLString(agName), quotedAG, clusterType, quotedAG)
 }
 
+// LocalReplicaStateSQL returns one "REPLICA|role|health|connected|sequence|failover_ready|databases" row.
+func LocalReplicaStateSQL(agName string) string {
+	return fmt.Sprintf(`SET NOCOUNT ON;
+SELECT 'REPLICA|' + ISNULL(rs.role_desc, '') + '|' + ISNULL(rs.synchronization_health_desc, '')
+    + '|' + ISNULL(rs.connected_state_desc, '') + '|' + CAST(ISNULL(ag.sequence_number, 0) AS varchar(20))
+    + '|' + CASE WHEN EXISTS (
+        SELECT 1 FROM sys.dm_hadr_database_replica_cluster_states dcs
+        WHERE dcs.replica_id = rs.replica_id AND dcs.is_failover_ready = 0) THEN '0' ELSE '1' END
+    + '|' + CAST((SELECT COUNT(*) FROM sys.availability_databases_cluster adc
+        WHERE adc.group_id = ag.group_id) AS varchar(10))
+FROM sys.availability_groups ag
+JOIN sys.dm_hadr_availability_replica_states rs ON ag.group_id = rs.group_id
+WHERE ag.name = '%s' AND rs.is_local = 1;`, escapeSQLString(agName))
+}
+
 // ActiveAutomaticSeedingSQL returns T-SQL (run on the primary) that lists the
-// AG databases for which an automatic seeding operation is currently in-flight
-// toward the named secondary replica. Rows are returned as "<dbname>|<state>"
-// where <state> is sys.dm_hadr_automatic_seeding.internal_state_desc
-// (INITIALIZING, WAITING_FOR_DATA, or RUNNING).
+// automatic seeding operations currently in-flight toward the named secondary
+// replica. Rows are returned as "SEED|<dbname>|<state>".
 //
 // Used to gate SET (ROLE = SECONDARY): issuing that command on a database that
 // is actively being seeded cancels the VDI restore (SQL Server internal reason
 // code 215). Other non-ONLINE transient states on the secondary (RESTORING
 // during SQL startup, brief RECOVERY_PENDING) are not true seeding and do NOT
-// need to block a re-seat.
+// need to block a re-seat. CHECK_IF_SEEDING_NEEDED and CATCHUP are excluded:
+// neither restores a backup, and both can sit idle for minutes.
 func ActiveAutomaticSeedingSQL(agName, secondaryReplicaName string) string {
 	return fmt.Sprintf(`SET NOCOUNT ON;
-SELECT DB_NAME(s.database_id) + '|' + s.internal_state_desc
+SELECT 'SEED|' + ISNULL(adc.database_name, '?') + '|' + ISNULL(s.current_state, '?')
 FROM sys.dm_hadr_automatic_seeding s
-JOIN sys.availability_replicas ar ON s.replica_id = ar.replica_id
-JOIN sys.availability_groups ag ON ar.group_id = ag.group_id
+JOIN sys.availability_groups ag ON s.ag_id = ag.group_id
+JOIN sys.availability_replicas ar ON s.ag_remote_replica_id = ar.replica_id
+LEFT JOIN sys.availability_databases_cluster adc ON s.ag_db_id = adc.group_database_id
 WHERE ag.name = '%s'
   AND ar.replica_server_name = '%s'
   AND s.completion_time IS NULL
-  AND s.internal_state_desc IN (N'INITIALIZING', N'WAITING_FOR_DATA', N'RUNNING');`,
+  AND s.current_state NOT IN (N'COMPLETED', N'FAILED', N'CHECK_IF_SEEDING_NEEDED', N'CATCHUP');`,
 		escapeSQLString(agName), escapeSQLString(secondaryReplicaName))
+}
+
+// InterruptedSeedSQL returns "INTERRUPTED|<database>|<age in seconds>" for a partial copy of an AG database that
+// never joined the AG while no seed is running on this replica, or "INTERRUPTED||0" when there is none.
+func InterruptedSeedSQL() string {
+	return `SET NOCOUNT ON;
+SELECT 'INTERRUPTED|' + ISNULL(MIN(d.name), '') + '|' + CAST(ISNULL(MIN(DATEDIFF(SECOND, d.create_date, GETDATE())), 0) AS varchar(20))
+FROM sys.databases d
+WHERE d.name = (
+    SELECT MIN(d2.name) FROM sys.databases d2
+    JOIN sys.availability_databases_cluster adc ON adc.database_name = d2.name
+    WHERE d2.state_desc = 'RESTORING' AND d2.replica_id IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM sys.dm_hadr_physical_seeding_stats WHERE end_time_utc IS NULL);`
+}
+
+// SeedAgesSQL (run on the primary) returns "SEEDAGE|<seconds>" for every seed of the database to the replica
+// that did not complete, and nothing unless the local copy of the database is online.
+func SeedAgesSQL(replicaName, database string) string {
+	return fmt.Sprintf(`SET NOCOUNT ON;
+SELECT 'SEEDAGE|' + CAST(DATEDIFF(SECOND, s.start_time, GETUTCDATE()) AS varchar(20))
+FROM sys.dm_hadr_automatic_seeding s
+JOIN sys.availability_replicas ar ON s.ag_remote_replica_id = ar.replica_id
+JOIN sys.availability_databases_cluster adc ON s.ag_db_id = adc.group_database_id
+JOIN sys.databases d ON d.name = adc.database_name AND d.state_desc = 'ONLINE'
+WHERE ar.replica_server_name = '%s' AND adc.database_name = N'%s' AND s.current_state <> N'COMPLETED';`,
+		escapeSQLString(replicaName), escapeSQLString(database))
+}
+
+// DropInterruptedSeedSQL drops the partial copy, unless it was joined or a seed started in the meantime.
+func DropInterruptedSeedSQL(database string) string {
+	return fmt.Sprintf(`SET NOCOUNT ON;
+IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'%s' AND state_desc = 'RESTORING' AND replica_id IS NULL)
+   AND NOT EXISTS (SELECT 1 FROM sys.dm_hadr_physical_seeding_stats WHERE end_time_utc IS NULL)
+    DROP DATABASE %s;
+ELSE THROW 50000, 'The copy is in use', 1;`, escapeSQLString(database), quoteBracketIdentifier(database))
+}
+
+// SetSeedingModeSQL changes how a replica is seeded (run on the primary). MANUAL cancels a seed that
+// is still listed as running, and AUTOMATIC starts a new one.
+func SetSeedingModeSQL(agName, replicaName, mode string) string {
+	return fmt.Sprintf("ALTER AVAILABILITY GROUP %s MODIFY REPLICA ON N'%s' WITH (SEEDING_MODE = %s);",
+		sanitizeIdentifier(agName), escapeSQLString(replicaName), mode)
+}
+
+// RevertProgressSQL returns "REVERTING|<databases>|<KB left to undo>" for the local replica.
+func RevertProgressSQL() string {
+	return `SET NOCOUNT ON;
+SELECT 'REVERTING|' + CAST(COUNT(DISTINCT drs.database_id) AS varchar(10)) + '|' + CAST(ISNULL(SUM(pc.cntr_value), 0) AS varchar(20))
+FROM sys.dm_hadr_database_replica_states drs
+LEFT JOIN sys.dm_os_performance_counters pc
+    ON pc.instance_name = DB_NAME(drs.database_id) AND pc.counter_name = 'Log remaining for undo'
+WHERE drs.is_local = 1 AND drs.synchronization_state_desc = 'REVERTING';`
+}
+
+// ResumeAfterRestartSQL resumes local AG databases and returns "RESUMED|<count>".
+//
+// SQL Server leaves them suspended after a restart. Databases an administrator
+// suspended (SUSPEND_FROM_USER) are left alone until the replica restarts.
+func ResumeAfterRestartSQL() string {
+	return `SET NOCOUNT ON;
+DECLARE @s nvarchar(max) = N'', @n int = 0;
+SELECT @s += N'ALTER DATABASE ' + QUOTENAME(DB_NAME(database_id)) + N' SET HADR RESUME;', @n += 1
+FROM sys.dm_hadr_database_replica_states
+WHERE is_local = 1 AND is_suspended = 1 AND suspend_reason_desc = 'SUSPEND_FROM_RESTART';
+EXEC(@s);
+SELECT 'RESUMED|' + CAST(@n AS varchar(10));`
 }
 
 // SecondaryAGDatabaseStatesSQL returns T-SQL (run on a secondary) that lists

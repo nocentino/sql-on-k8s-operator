@@ -5,7 +5,9 @@ SA="YourStrong!Passw0rd"
 DB="tpcc"
 STORAGE_URL="https://testdbaen.blob.core.windows.net/testdb"
 BAK_FILE="TPCC-5G.bak"
-SAS_TOKEN="sv=2025-11-05&ss=bfqt&srt=sco&sp=rwdlacupiytfx&se=2027-06-03T21:33:46Z&st=2026-04-21T13:18:46Z&spr=https&sig=AoLaWqNC4J1a%2BTOvB1K08ez5xJJB12l3sVED8FTpmjE%3D"
+ENV_FILE="$(dirname "$0")/.env"
+[ -f "$ENV_FILE" ] && source "$ENV_FILE"
+: "${SAS_TOKEN:?Set SAS_TOKEN in $ENV_FILE}"
 
 echo "=== Detecting primary replica ==="
 PRIMARY=""
@@ -55,26 +57,25 @@ for db in tpcc testdb; do
 done
 
 echo ""
-echo "=== Step 1: Create Azure Blob credential on primary ==="
-sqlcmd -Q "
-IF EXISTS (SELECT 1 FROM sys.credentials WHERE name = '${STORAGE_URL}')
-    DROP CREDENTIAL [${STORAGE_URL}];
-CREATE CREDENTIAL [${STORAGE_URL}]
-    WITH IDENTITY = 'SHARED ACCESS SIGNATURE',
-    SECRET = '${SAS_TOKEN}';
-PRINT 'Credential created';
-"
+echo "=== Step 1: Download ${BAK_FILE} to the primary ==="
+# RESTORE FROM URL rejects newer SAS versions with "The data is invalid". The URL goes through stdin to keep the token out of the process list.
+BAK_PATH="/var/opt/mssql/data/${BAK_FILE}"
+printf '%s\n' "${STORAGE_URL}/${BAK_FILE}?${SAS_TOKEN#\?}" | kubectl exec -i "$PRIMARY" -- wget -q -i - -O "$BAK_PATH" \
+    || { echo "ERROR: could not download ${BAK_FILE}"; exit 1; }
 
 echo ""
-echo "=== Step 2: Restore ${DB} from Azure Blob (this may take several minutes) ==="
-sqlcmd -Q "
+echo "=== Step 2: Restore ${DB} (this may take several minutes) ==="
+sqlcmd -b -Q "
 RESTORE DATABASE [${DB}]
-FROM URL = N'${STORAGE_URL}/${BAK_FILE}'
+FROM DISK = N'${BAK_PATH}'
 WITH MOVE N'TPCC' TO N'/var/opt/mssql/data/tpcc.mdf',
      MOVE N'TPCC_log' TO N'/var/opt/mssql/data/tpcc_log.ldf',
      STATS = 10;
 PRINT 'Restore complete';
 "
+restored=$?
+kubectl exec "$PRIMARY" -- rm -f "$BAK_PATH"
+[ "$restored" -eq 0 ] || { echo "ERROR: could not restore ${DB}"; exit 1; }
 
 echo ""
 echo "=== Step 3: Set RECOVERY FULL and DELAYED_DURABILITY ==="

@@ -21,8 +21,20 @@ import (
 	"errors"
 	"testing"
 
+	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
 	"github.com/anocentino/sql-on-k8s-operator/internal/sqlutil"
 )
+
+func TestSetPrimary(t *testing.T) {
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{}
+	ag.Status.PrimaryReplica, ag.Status.PrimaryDiagsFailures = "ag-0", 2
+	if setPrimary(ag, "ag-0"); ag.Status.PrimaryDiagsFailures != 2 {
+		t.Error("the failure count was reset although the primary did not change")
+	}
+	if setPrimary(ag, "ag-1"); ag.Status.PrimaryReplica != "ag-1" || ag.Status.PrimaryDiagsFailures != 0 {
+		t.Errorf("new primary starts with %+v, want ag-1 without failures", ag.Status)
+	}
+}
 
 // TestEvaluatePrimaryDiagsResult covers the pure state-transition that drives
 // Layer 2 (sp_server_diagnostics) gray-failure detection. This is the logic

@@ -41,6 +41,9 @@ import (
 // keep the reconciler responsive.
 const DefaultExecTimeout = 30 * time.Second
 
+// stateQueryTimeout bounds role and health queries, so that a frozen SQL Server cannot delay a failover.
+const stateQueryTimeout = 5 * time.Second
+
 // Executor runs T-SQL statements inside a running SQL Server pod using kubectl exec.
 type Executor struct {
 	Client     kubernetes.Interface
@@ -189,12 +192,16 @@ WHERE  component_name IN ('system', 'resource', 'query_processing', 'io_subsyste
 		return ServerDiagnostics{}, err
 	}
 
-	// sp_server_diagnostics state values: 1=clean, 2=warning, 3=error.
-	const stateError = 3
+	return parseServerDiagnostics(res.Stdout), nil
+}
 
-	// All components default to healthy; only flip to false when state = 3.
+func parseServerDiagnostics(stdout string) ServerDiagnostics {
+	// sp_server_diagnostics state values: 0=unknown, 1=clean, 2=warning, 3=error.
+	const stateWarning, stateError = 2, 3
+
+	// Components that are missing from the output count as healthy.
 	diag := ServerDiagnostics{System: true, Resource: true, QueryProcessing: true, IOSubsystem: true}
-	for line := range strings.SplitSeq(res.Stdout, "\n") {
+	for line := range strings.SplitSeq(stdout, "\n") {
 		line = strings.TrimSpace(line)
 		parts := strings.SplitN(line, "|", 2)
 		if len(parts) != 2 {
@@ -213,10 +220,10 @@ WHERE  component_name IN ('system', 'resource', 'query_processing', 'io_subsyste
 		case "query_processing":
 			diag.QueryProcessing = state != stateError
 		case "io_subsystem":
-			diag.IOSubsystem = state != stateError
+			diag.IOSubsystem = state < stateWarning
 		}
 	}
-	return diag, nil
+	return diag
 }
 
 // IsReady returns true when a SELECT 1 query succeeds, indicating SQL Server is up.
@@ -230,6 +237,8 @@ func (e *Executor) IsReady(ctx context.Context, namespace, podName, containerNam
 
 // GetAGRole returns the current AG role of the named instance (PRIMARY, SECONDARY, or RESOLVING).
 func (e *Executor) GetAGRole(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, stateQueryTimeout)
+	defer cancel()
 	query := fmt.Sprintf(`
 SET NOCOUNT ON;
 SELECT rs.role_desc
@@ -249,6 +258,156 @@ WHERE ag.name = '%s' AND rs.is_local = 1;`, escapeSQLString(agName))
 		}
 	}
 	return "", nil
+}
+
+// LocalReplicaState is a replica's own view of its AG membership; the zero value means it has not joined.
+type LocalReplicaState struct {
+	Role          string
+	Health        string
+	Connected     bool
+	Sequence      int64
+	FailoverReady bool
+	Databases     int
+}
+
+// GetLocalReplicaState queries the named pod for its own AG replica state.
+func (e *Executor) GetLocalReplicaState(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (LocalReplicaState, error) {
+	ctx, cancel := context.WithTimeout(ctx, stateQueryTimeout)
+	defer cancel()
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, LocalReplicaStateSQL(agName))
+	if err != nil {
+		return LocalReplicaState{}, err
+	}
+	return parseLocalReplicaState(res.Stdout)
+}
+
+func parseLocalReplicaState(stdout string) (LocalReplicaState, error) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), "|")
+		if len(fields) != 7 || fields[0] != "REPLICA" {
+			continue
+		}
+		sequence, err := strconv.ParseInt(fields[4], 10, 64)
+		if err != nil {
+			return LocalReplicaState{}, fmt.Errorf("could not parse AG sequence number %q: %w", fields[4], err)
+		}
+		databases, err := strconv.Atoi(fields[6])
+		if err != nil {
+			return LocalReplicaState{}, fmt.Errorf("could not parse AG database count %q: %w", fields[6], err)
+		}
+		return LocalReplicaState{
+			Role:          fields[1],
+			Health:        fields[2],
+			Connected:     fields[3] == "CONNECTED",
+			Sequence:      sequence,
+			FailoverReady: fields[5] == "1",
+			Databases:     databases,
+		}, nil
+	}
+	return LocalReplicaState{}, nil
+}
+
+// GetInterruptedSeed returns the AG database whose seed to this pod was interrupted, or "", and the age of its copy.
+func (e *Executor) GetInterruptedSeed(ctx context.Context, namespace, podName, containerName, saPassword string) (string, time.Duration, error) {
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, InterruptedSeedSQL())
+	if err != nil {
+		return "", 0, err
+	}
+	return parseInterruptedSeed(res.Stdout)
+}
+
+func parseInterruptedSeed(stdout string) (string, time.Duration, error) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "INTERRUPTED|")
+		if !ok {
+			continue
+		}
+		// A database name may itself contain the separator.
+		if i := strings.LastIndex(value, "|"); i >= 0 {
+			age, err := strconv.Atoi(value[i+1:])
+			return value[:i], time.Duration(age) * time.Second, err
+		}
+	}
+	return "", 0, fmt.Errorf("no seed state in output %q", stdout)
+}
+
+// GetSeedAges returns how long ago each incomplete seed of the database to the replica started, as seen by the primary.
+func (e *Executor) GetSeedAges(ctx context.Context, namespace, primary, containerName, saPassword, replicaName, database string) ([]time.Duration, error) {
+	res, err := e.ExecSQL(ctx, namespace, primary, containerName, saPassword, SeedAgesSQL(replicaName, database))
+	if err != nil {
+		return nil, err
+	}
+	var ages []time.Duration
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "SEEDAGE|"); ok {
+			age, err := strconv.Atoi(value)
+			if err != nil {
+				return nil, err
+			}
+			ages = append(ages, time.Duration(age)*time.Second)
+		}
+	}
+	return ages, nil
+}
+
+// GetRevertProgress reports whether the pod has databases in REVERTING state and how much is left to undo.
+func (e *Executor) GetRevertProgress(ctx context.Context, namespace, podName, containerName, saPassword string) (remainingKB int64, reverting bool, err error) {
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, RevertProgressSQL())
+	if err != nil {
+		return 0, false, err
+	}
+	return parseRevertProgress(res.Stdout)
+}
+
+func parseRevertProgress(stdout string) (remainingKB int64, reverting bool, err error) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if fields := strings.Split(strings.TrimSpace(line), "|"); len(fields) == 3 && fields[0] == "REVERTING" {
+			remainingKB, err = strconv.ParseInt(fields[2], 10, 64)
+			return remainingKB, fields[1] != "0", err
+		}
+	}
+	return 0, false, fmt.Errorf("no revert progress in output %q", stdout)
+}
+
+// GetReplicaConfig returns the settings of every replica in the AG, keyed by replica name.
+func (e *Executor) GetReplicaConfig(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (map[string]ReplicaConfig, error) {
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, ReplicaConfigSQL(agName))
+	if err != nil {
+		return nil, err
+	}
+	return parseReplicaConfig(res.Stdout)
+}
+
+func parseReplicaConfig(stdout string) (map[string]ReplicaConfig, error) {
+	configs := map[string]ReplicaConfig{}
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if fields := strings.Split(strings.TrimSpace(line), "|"); len(fields) == 5 && fields[0] == "CONFIG" {
+			configs[fields[1]] = ReplicaConfig{AvailabilityMode: fields[2], AllowConnections: fields[3], Connected: fields[4] == "CONNECTED"}
+		}
+	}
+	// An empty result would look as if every replica had to be added.
+	if len(configs) == 0 {
+		return nil, fmt.Errorf("no replicas in output %q", stdout)
+	}
+	return configs, nil
+}
+
+// ResumeAfterRestart resumes the pod's AG databases and returns how many were suspended by a restart.
+func (e *Executor) ResumeAfterRestart(ctx context.Context, namespace, podName, containerName, saPassword string) (int, error) {
+	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, ResumeAfterRestartSQL())
+	if err != nil {
+		return 0, err
+	}
+	return parseResumedCount(res.Stdout)
+}
+
+func parseResumedCount(stdout string) (int, error) {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if count, ok := strings.CutPrefix(strings.TrimSpace(line), "RESUMED|"); ok {
+			return strconv.Atoi(count)
+		}
+	}
+	return 0, fmt.Errorf("no resume count in output %q", stdout)
 }
 
 // GetRequiredSyncSecondaries returns the AG's REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT.
@@ -317,6 +476,8 @@ func (e *Executor) WriteFileToPod(ctx context.Context, namespace, podName, conta
 // Note: synchronization_state_desc (SYNCHRONIZED/SYNCHRONIZING) is a database-level column
 // found only in sys.dm_hadr_database_replica_states, not in the replica-level DMV.
 func (e *Executor) GetAGSyncState(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, stateQueryTimeout)
+	defer cancel()
 	query := fmt.Sprintf(`
 SET NOCOUNT ON;
 SELECT rs.synchronization_health_desc

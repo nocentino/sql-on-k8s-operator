@@ -21,6 +21,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSanitizeIdentifier(t *testing.T) {
@@ -132,6 +133,104 @@ func TestJoinDatabaseToAGAllowsHyphenatedDB(t *testing.T) {
 	}
 	if !strings.Contains(got, "[ag0]") {
 		t.Errorf("expected bracket-quoted AG name, got: %s", got)
+	}
+}
+
+func TestActiveAutomaticSeedingSQL(t *testing.T) {
+	sql := ActiveAutomaticSeedingSQL("AG1", "mssql-ag-1")
+	for _, want := range []string{"'SEED|'", "s.ag_remote_replica_id", "N'CHECK_IF_SEEDING_NEEDED'", "N'CATCHUP'"} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("ActiveAutomaticSeedingSQL missing %q", want)
+		}
+	}
+	for _, invalid := range []string{"internal_state_desc", "s.replica_id", "s.database_id"} {
+		if strings.Contains(sql, invalid) {
+			t.Errorf("ActiveAutomaticSeedingSQL uses %q, which the view does not have", invalid)
+		}
+	}
+}
+
+func TestParseServerDiagnostics(t *testing.T) {
+	got := parseServerDiagnostics("\nsystem|1\nresource|2\nquery_processing|3\nio_subsystem|2\n")
+	if want := (ServerDiagnostics{System: true, Resource: true}); got != want {
+		t.Errorf("parseServerDiagnostics() = %+v, want %+v", got, want)
+	}
+	if got := parseServerDiagnostics("io_subsystem|0\n"); !got.IOSubsystem {
+		t.Error("an unknown I/O state must not count as a warning")
+	}
+}
+
+func TestParseInterruptedSeed(t *testing.T) {
+	if db, age, err := parseInterruptedSeed("\n---\nINTERRUPTED|my|db|90\n"); db != "my|db" || age != 90*time.Second || err != nil {
+		t.Errorf("interrupted seed = %q, %v, %v", db, age, err)
+	}
+	if db, _, err := parseInterruptedSeed("\n---\nINTERRUPTED||0\n"); db != "" || err != nil {
+		t.Errorf("no interrupted seed = %q, %v", db, err)
+	}
+	if _, _, err := parseInterruptedSeed(""); err == nil {
+		t.Error("missing output must be an error")
+	}
+}
+
+func TestDropInterruptedSeedSQLIsGuarded(t *testing.T) {
+	got := DropInterruptedSeedSQL("it's]db")
+	for _, want := range []string{"N'it''s]db'", "'RESTORING' AND replica_id IS NULL", "DROP DATABASE [it's]]db]"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestParseRevertProgress(t *testing.T) {
+	if kb, reverting, err := parseRevertProgress("\n---\nREVERTING|1|208912\n"); kb != 208912 || !reverting || err != nil {
+		t.Errorf("reverting replica = %d, %v, %v", kb, reverting, err)
+	}
+	if _, reverting, err := parseRevertProgress("\n---\nREVERTING|0|0\n"); reverting || err != nil {
+		t.Errorf("idle replica = %v, %v", reverting, err)
+	}
+	if _, _, err := parseRevertProgress(""); err == nil {
+		t.Error("missing output must be an error")
+	}
+}
+
+func TestParseReplicaConfig(t *testing.T) {
+	got, err := parseReplicaConfig("\n------\nCONFIG|ag-0|SYNCHRONOUS_COMMIT|ALL|CONNECTED\nCONFIG|ag-1|ASYNCHRONOUS_COMMIT|NO|DISCONNECTED\n")
+	if err != nil || len(got) != 2 || !got["ag-0"].Connected || got["ag-1"] != (ReplicaConfig{"ASYNCHRONOUS_COMMIT", "NO", false}) {
+		t.Errorf("parseReplicaConfig() = %+v, %v", got, err)
+	}
+	if _, err := parseReplicaConfig("\n------\n"); err == nil {
+		t.Error("an empty result must be an error, not a request to add every replica")
+	}
+}
+
+func TestParseResumedCount(t *testing.T) {
+	if got, err := parseResumedCount("\n------\nRESUMED|2\n"); err != nil || got != 2 {
+		t.Errorf("parseResumedCount() = %d, %v; want 2", got, err)
+	}
+	if _, err := parseResumedCount("------"); err == nil {
+		t.Error("expected an error when the count is missing")
+	}
+	if !strings.Contains(ResumeAfterRestartSQL(), "'SUSPEND_FROM_RESTART'") {
+		t.Error("databases suspended by an administrator must not be resumed")
+	}
+}
+
+func TestParseLocalReplicaState(t *testing.T) {
+	header := "\n----------\n"
+	got, err := parseLocalReplicaState(header + "REPLICA|SECONDARY|HEALTHY|CONNECTED|8589934596|1|2\n")
+	want := LocalReplicaState{Role: "SECONDARY", Health: "HEALTHY", Connected: true, Sequence: 8589934596, FailoverReady: true, Databases: 2}
+	if err != nil || got != want {
+		t.Errorf("parseLocalReplicaState() = %+v, %v; want %+v", got, err, want)
+	}
+	got, err = parseLocalReplicaState(header + "REPLICA|RESOLVING|NOT_HEALTHY|DISCONNECTED|1|0|1")
+	if err != nil || got.Connected || got.FailoverReady {
+		t.Errorf("DISCONNECTED replica parsed as %+v, %v", got, err)
+	}
+	if got, err = parseLocalReplicaState(header); err != nil || got != (LocalReplicaState{}) {
+		t.Errorf("no rows parsed as %+v, %v; want the zero value", got, err)
+	}
+	if _, err = parseLocalReplicaState("REPLICA|PRIMARY|HEALTHY|CONNECTED|x|1|1"); err == nil {
+		t.Error("expected an error for a malformed sequence number")
 	}
 }
 

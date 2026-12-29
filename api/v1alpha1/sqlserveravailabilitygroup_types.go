@@ -53,6 +53,15 @@ const (
 	AGClusterTypeExternal AGClusterType = "EXTERNAL"
 )
 
+// UnavailableSecondaryPolicy decides what happens to writes while a synchronous secondary is unavailable.
+// +kubebuilder:validation:Enum=BlockWrites;AllowWrites
+type UnavailableSecondaryPolicy string
+
+const (
+	BlockWrites UnavailableSecondaryPolicy = "BlockWrites"
+	AllowWrites UnavailableSecondaryPolicy = "AllowWrites"
+)
+
 // AutomaticFailoverSpec configures the operator's automatic unplanned-failover behaviour.
 // Only meaningful when ClusterType is EXTERNAL.
 type AutomaticFailoverSpec struct {
@@ -136,6 +145,7 @@ type ListenerSpec struct {
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.automaticFailover) || !self.automaticFailover.enabled || self.clusterType == 'EXTERNAL'",message="automaticFailover requires clusterType: EXTERNAL"
 // +kubebuilder:validation:XValidation:rule="!self.replicas.exists(r, r.failoverMode == 'Automatic') || self.clusterType == 'EXTERNAL'",message="failoverMode Automatic on any replica requires clusterType: EXTERNAL"
+// +kubebuilder:validation:XValidation:rule="!has(self.unavailableSecondaryPolicy) || self.unavailableSecondaryPolicy != 'AllowWrites' || self.clusterType == 'EXTERNAL'",message="unavailableSecondaryPolicy AllowWrites requires clusterType: EXTERNAL"
 type SQLServerAvailabilityGroupSpec struct {
 	// AGName is the name of the SQL Server Availability Group (T-SQL).
 	// Must start with a letter or underscore and contain only letters, digits, and underscores.
@@ -215,6 +225,17 @@ type SQLServerAvailabilityGroupSpec struct {
 	// +optional
 	RequiredSynchronizedSecondariesToCommit *int32 `json:"requiredSynchronizedSecondariesToCommit,omitempty"`
 
+	// UnavailableSecondaryPolicy decides what happens to writes while a synchronous secondary
+	// is unavailable. BlockWrites (default) leaves the replica synchronous, so the primary can
+	// stop confirming writes until it returns, most often in a 2-replica AG.
+	//
+	// AllowWrites makes the replica asynchronous after 30 seconds, unless fewer than
+	// RequiredSynchronizedSecondariesToCommit others are connected, and synchronous again once it
+	// has caught up. Until then it is never promoted: if the primary is lost for good in that
+	// time, the writes confirmed since then are lost with it. Requires ClusterType EXTERNAL.
+	// +optional
+	UnavailableSecondaryPolicy UnavailableSecondaryPolicy `json:"unavailableSecondaryPolicy,omitempty"`
+
 	// Listener configures the read-write AG listener Service.
 	// The service selector is automatically updated to point only at the current primary replica.
 	// +optional
@@ -244,6 +265,23 @@ type SQLServerAvailabilityGroupSpec struct {
 	// Tolerations for all replica pods.
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
+	// Timezone sets the TZ environment variable on every replica (e.g. Europe/Berlin).
+	// SQL Server uses it for GETDATE() and other local-time functions; the default is UTC.
+	// Changing it restarts the replicas one at a time.
+	// +optional
+	Timezone string `json:"timezone,omitempty"`
+
+	// AdditionalEnvVars are extra environment variables for every replica.
+	// Variables managed by the operator (such as MSSQL_SA_PASSWORD and AG_NAME) are rejected.
+	// Changing them restarts the replicas one at a time.
+	// +optional
+	AdditionalEnvVars []corev1.EnvVar `json:"additionalEnvVars,omitempty"`
+}
+
+// AGManagedEnvVars are set by the operator and cannot be overridden through AdditionalEnvVars.
+var AGManagedEnvVars = []string{
+	"ACCEPT_EULA", "MSSQL_PID", "MSSQL_AGENT_ENABLED", "AG_NAME", "SA_PASSWORD", "MSSQL_SA_PASSWORD", "MSSQL_TCP_PORT",
 }
 
 // AGReplicaStatus captures the observed state of a single replica.
@@ -313,6 +351,11 @@ type SQLServerAvailabilityGroupStatus struct {
 	// Populated only when spec.requiredSynchronizedSecondariesToCommit is set.
 	// +optional
 	RequiredSynchronizedSecondariesToCommit *int32 `json:"requiredSynchronizedSecondariesToCommit,omitempty"`
+
+	// DegradedReplicas are synchronous replicas that are asynchronous for now because they were
+	// unavailable. They are not promoted until they have caught up.
+	// +optional
+	DegradedReplicas []string `json:"degradedReplicas,omitempty"`
 
 	// Conditions represent the current state of the AG.
 	// +listType=map

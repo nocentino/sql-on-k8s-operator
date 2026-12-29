@@ -15,7 +15,7 @@ For a detailed introduction to see [Introducing sql-on-k8s-operator](https://www
 - [Volume Expansion](#volume-expansion)
 - [Admission Webhooks](#admission-webhooks)
 - [API Reference](#api-reference)
-- [Testing Failover](#testing-failover)
+- [Testing](#testing)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
 - [Uninstall](#uninstall)
@@ -62,7 +62,7 @@ The operator provides two custom resources:
 - Docker **17.03+** (or compatible container runtime)
 - kubectl **v1.11.3+**
 - A Kubernetes **v1.11.3+** cluster
-- The operator manages its own AG endpoint certificates — no cert-manager required for the core install (`dist/install.yaml`). [cert-manager](https://cert-manager.io/) **is** required only if you deploy via `make deploy` with the validating admission webhooks enabled.
+- [cert-manager](https://cert-manager.io/) must be installed first. Both `dist/install.yaml` and `make deploy` use it for the admission webhook and metrics certificates. The operator manages the AG endpoint certificates itself.
 
 ### 1. Deploy the operator
 
@@ -192,17 +192,26 @@ spec:
 
 ### Planned failover (preStop hook)
 
-The operator sets a `preStop` lifecycle hook on every SQL Server container. When Kubernetes terminates the primary pod (rolling update, node drain, manual delete with grace period), the hook runs **before** SIGTERM while the pod is still fully alive:
+The operator sets a `preStop` lifecycle hook on every SQL Server container. When Kubernetes terminates a pod (node drain, manual delete with grace period), the hook runs while SQL Server is still fully alive:
 
-1. Query `sys.dm_hadr_availability_replica_states WHERE is_local = 1` to check if this pod is PRIMARY (`role = 1`). Exit immediately if not.
-2. Find a SYNCHRONIZED, CONNECTED secondary by joining replica states with `sys.availability_replicas`.
-3. Connect to the target secondary via its headless service FQDN and issue `sp_set_session_context @key = N'external_cluster', @value = N'yes'; ALTER AVAILABILITY GROUP [AG] FAILOVER`.
-4. The secondary atomically becomes PRIMARY — client connections redirect via the listener with zero dropped transactions.
-5. SIGTERM then fires on the now-demoted pod. Shutting down a secondary is completely benign.
+1. If the pod is PRIMARY, find a HEALTHY, CONNECTED, synchronous secondary and check that it accepts connections.
+2. Take the AG offline on this pod, then promote the secondary. Taking the old primary offline first means two primaries can never exist at the same time. If the promotion fails, this pod is promoted again.
+3. If the pod is a secondary, suspend its databases so the primary stops waiting for it to acknowledge commits.
+4. Shut SQL Server down. The container image does not act on SIGTERM, so without this step SQL Server would run until the grace period ends and then be killed.
 
-If no eligible secondary exists, the hook exits 0 immediately and Kubernetes proceeds with SIGTERM — falling back to unplanned failover. The hook always exits 0 to avoid blocking shutdown.
+If no eligible secondary exists, the failover is skipped. The hook always exits 0 to avoid blocking shutdown, and the pod has a 120 s grace period.
 
-**Net effect:** Rolling updates and node drains behave like planned failovers (~6 s recovery) instead of hard failures (~90 s with connection drops).
+### Pod template changes
+
+Changing the image, `resources`, `nodeSelector`, `tolerations`, `mssqlConf`, `timezone` or `additionalEnvVars` replaces the AG's pods. The operator does this itself (the StatefulSet uses `OnDelete`), because Kubernetes cannot tell whether a replica is synchronized:
+
+1. Restart the secondaries one at a time, waiting for each to synchronize.
+2. Move the primary role to an updated synchronous secondary.
+3. Restart the former primary.
+
+`status.conditions[type=RolloutInProgress]` shows what the rollout is doing or waiting for. If an updated pod does not come back healthy, the rollout stops there and the remaining replicas keep running.
+
+**Upgrading the operator:** when a new operator version changes the pod template, every AG goes through this rollout once, right after the upgrade. Plan it for a time when one short failover per AG is acceptable.
 
 ### Unplanned failover (automatic promotion)
 
@@ -213,7 +222,7 @@ When the primary pod crashes or is force-deleted (`--grace-period=0`), the preSt
 3. The new primary begins serving requests. The listener Service selector is updated.
 4. The killed pod restarts and re-joins the AG in `RESOLVING` state. The operator issues `SET (ROLE = SECONDARY)` to transition it. A **primary guard** ensures the operator never re-seats the pod recorded as the current primary — after a planned failover, the outgoing primary's DMVs can briefly report the new primary as a RESOLVING secondary, and re-seating it would wreck the AG.
 5. If `SET (ROLE = SECONDARY)` fails with Msg 41104 (stale AG resource state), the operator escalates:
-   - **If the pod still reports PRIMARY locally** (split-brain after planned failover): issue `ALTER AG OFFLINE` to reset from PRIMARY → RESOLVING.
+   - **If the pod reports PRIMARY locally**: compare the AG sequence numbers of all replicas, and issue `ALTER AG OFFLINE` only on a primary that is older than another one.
    - **If the pod is in RESOLVING** (unplanned failover): after 15 s, issue `ALTER AG OFFLINE` + bilateral HADR endpoint restart (restart endpoints on both the stuck replica and the current primary). The mirroring transport caches connection state on both sides — restarting only one side is insufficient.
 6. If the first bilateral restart doesn't resolve it, retry every 90 s.
 
@@ -230,10 +239,11 @@ This catches edge cases where the NotReady timer never fires because the pod is 
 
 After any failover, secondaries may lose database synchronization with the new primary. Their replica role is SECONDARY but databases are stuck in NOT SYNCHRONIZING state. The operator handles this with two-tier escalation:
 
-1. Re-issue `SET (ROLE = SECONDARY)` to force re-establishment of the database mirroring session. The **primary guard** ensures the operator never re-seats the pod recorded as the current primary — stale DMV data after a planned failover can briefly report the new primary as a NOT SYNCHRONIZING secondary.
-2. If the replica is actively seeding (automatic seeding has not yet delivered all databases), the operator skips re-seating to avoid destabilising the data transfer.
-3. If the replica remains NOT SYNCHRONIZING for 15 s despite successful re-seats, restart its HADR endpoint (clears collateral damage from bilateral restarts affecting bystander replicas).
-4. If still NOT SYNCHRONIZING at 30 s, escalate to bilateral restart (secondary + primary endpoints). Reset the timer and repeat the cycle.
+1. If a restart left the databases suspended, resume them. This is usually all a restarted replica needs.
+2. Otherwise re-issue `SET (ROLE = SECONDARY)` to force re-establishment of the database mirroring session. The **primary guard** ensures the operator never re-seats the pod recorded as the current primary — stale DMV data after a planned failover can briefly report the new primary as a NOT SYNCHRONIZING secondary.
+3. If the replica is actively seeding (automatic seeding has not yet delivered all databases), the operator skips re-seating to avoid destabilising the data transfer. If SQL Server restarted during seeding, the seed cannot continue; the operator then drops the incomplete copy and seeds again, see [Restart an interrupted seed](#restart-an-interrupted-seed).
+4. If the replica is still DISCONNECTED after 15 s, restart its HADR endpoint; after 30 s, restart the endpoints on both the secondary and the primary. While another secondary is healthy, the primary's endpoint is restarted only after 90 s, because that disconnects the healthy one too and pauses writes.
+5. A replica that is CONNECTED is left alone for 90 s after each re-seat, because SQL Server needs that long to resynchronize and every re-seat starts it over. Endpoint restarts follow only after 180 s and 270 s.
 
 This layered approach handles direct connectivity failures, collateral damage from primary endpoint restarts, and transient DMV inconsistencies after role transitions.
 
@@ -277,9 +287,29 @@ Deploying with exactly one primary and one synchronous secondary is fully suppor
 
 Even with `requiredSynchronizedSecondariesToCommit` left unset (default), a `SynchronousCommit` secondary that has not been definitively marked disconnected keeps the primary waiting on `HADR_SYNC_COMMIT` for its commit acknowledgment — this is SQL Server's own Always On behavior, not something the operator introduces. In testing on AKS, killing the sole secondary during active writes stalled a subsequent write on the primary for several minutes, bounded by how long the operator's [NOT SYNCHRONIZING recovery](#post-failover-not-synchronizing-recovery) ladder (re-seat → HADR endpoint restart → bilateral restart) took to reconnect it — reads were unaffected until the pending write's schema lock caused other sessions on the same database to stall too. With 3+ replicas this isn't visible because the primary always has another synchronized partner to fall back on.
 
-The operator intentionally does **not** auto-demote a stalled secondary to `ASYNCHRONOUS_COMMIT` to unblock the primary — trading durability for availability is an administrator decision, not one the operator should make silently.
+The operator does **not** switch a lost secondary to `ASYNCHRONOUS_COMMIT` unless you ask for it: trading durability for availability is an administrator decision. To opt in, see [Allowing writes without a lost secondary](#allowing-writes-without-a-lost-secondary-unavailablesecondarypolicy).
 
 **Recommendation:** use 3+ replicas if write availability during a single secondary outage matters. If you do use a 2-replica AG, leave `requiredSynchronizedSecondariesToCommit` unset (setting it to 1 only makes the stall worse, since the primary would never proceed until the secondary reconnects) and expect a multi-minute write stall as a possible outcome of any secondary disruption.
+
+### Allowing writes without a lost secondary: `unavailableSecondaryPolicy`
+
+Off by default. Enable it per AG if writes matter more to you than a second copy of every write:
+
+```yaml
+spec:
+  clusterType: EXTERNAL
+  unavailableSecondaryPolicy: AllowWrites   # default: BlockWrites
+```
+
+It can be changed at any time and restarts nothing. With `AllowWrites`:
+
+1. When a synchronous secondary has been disconnected from the primary for 30 s, the operator makes it asynchronous, so the primary stops waiting for it. It is listed in `status.degradedReplicas`, and the condition `ReplicaDegraded` is `True`.
+2. When it is back and has caught up, the operator makes it synchronous again.
+3. Until then the operator never promotes it. It missed confirmed writes without knowing it, so SQL Server itself would accept a failover to it.
+
+**The risk:** in a 2-replica AG, everything written in that time exists only on the primary. If the primary's volume is lost before the secondary has caught up, those writes are lost. If only the primary's pod fails, no data is lost, but the AG is down until the pod is back.
+
+A secondary is not made asynchronous if fewer than `requiredSynchronizedSecondariesToCommit` others would remain, so in a 2-replica AG leave that at 0 or unset.
 
 ### `FailoverBlocked` status condition
 
@@ -296,17 +326,72 @@ ALTER AVAILABILITY GROUP [AG1] FAILOVER;
 
 This mirrors the promote action in Microsoft's [mssql-server-ha](https://github.com/microsoft/mssql-server-ha) ag-helper. SQL Server verifies from its local copy of the AG configuration that the target replica had received every committed transaction. If not, it rejects the command with **error 41142** and the operator retries on the next reconcile. `FORCE_FAILOVER_ALLOW_DATA_LOSS` is never used.
 
+### Manual failover and data loss
+
+**To move the primary, delete the primary pod.** Do not run `ALTER AVAILABILITY GROUP ... FAILOVER` on its own: it can lose confirmed writes, even with synchronous replicas.
+
+With `CLUSTER_TYPE = EXTERNAL`, SQL Server leaves it to the cluster manager to stop the old primary. A `FAILOVER` that you run yourself only promotes the new one. Until the operator notices, up to 60 s later, both are primary, and clients that are still connected to the old one can keep writing to it. When it rejoins as a secondary, those writes are undone.
+
+| What you do | Can confirmed writes be lost? |
+|---|---|
+| Delete the primary pod, drain its node, or change the pod template | No. The old primary is taken offline before the new one is promoted |
+| Automatic failover by the operator | No. Only a replica that SQL Server accepts as synchronized is promoted |
+| `FAILOVER` on a secondary while the old primary is running | **Yes**, everything the old primary confirms until the operator stops it |
+| `FAILOVER` on a secondary listed in `status.degradedReplicas` | **Yes**, everything it missed. SQL Server may accept the command |
+| `FORCE_FAILOVER_ALLOW_DATA_LOSS`, or promoting an asynchronous replica | **Yes**, everything the replica had not received |
+
+**No setting makes a bare `FAILOVER` safe.** `requiredSynchronizedSecondariesToCommit: 1` does not prevent the loss: with 3 synchronous replicas, the old primary can still get its confirmations from the third one. In one test with that setting, 1,204 confirmed writes were lost. Requiring every secondary closes that gap in theory, and two tests with it lost nothing, but writes then stop whenever any secondary is unavailable. The loss depends on timing and does not happen every time, so a failover that went well once proves nothing. Use the procedure below.
+
+#### Procedure
+
+1. Check that all replicas are healthy and that `degradedReplicas` is empty:
+
+   ```bash
+   kubectl get sqlag mssql-ag -o jsonpath='{.status.primaryReplica}{"\n"}{.status.degradedReplicas}{"\n"}{range .status.replicaStatuses[*]}{.name} {.role} {.synchronizationState}{"\n"}{end}'
+   ```
+
+2. Delete the primary pod. Do not add `--force` or `--grace-period=0`: the preStop hook needs the time to fail over.
+
+   ```bash
+   kubectl delete pod "$(kubectl get sqlag mssql-ag -o jsonpath='{.status.primaryReplica}')"
+   ```
+
+3. Repeat step 1 until there is a new primary and every replica is `HEALTHY`.
+
+#### If you must use T-SQL
+
+Use this to choose the new primary, or to fail over without restarting a pod. Take the old primary offline **first**, and run the steps without a pause, because the AG has no primary in between:
+
+```sql
+-- 1. On the primary: the target must be SYNCHRONIZED for every database
+SELECT ar.replica_server_name, d.database_name, d.is_failover_ready
+FROM sys.dm_hadr_database_replica_cluster_states d
+JOIN sys.availability_replicas ar ON ar.replica_id = d.replica_id;
+
+-- 2. On the primary: stop accepting writes
+ALTER AVAILABILITY GROUP [AG1] OFFLINE;
+
+-- 3. On the target
+EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
+ALTER AVAILABILITY GROUP [AG1] FAILOVER;
+
+-- 4. On the old primary, so that the new one does not wait for it
+ALTER AVAILABILITY GROUP [AG1] SET (ROLE = SECONDARY);
+```
+
+If step 3 fails, run its two statements on the old primary to put it back into service.
+
 ### Typical planned failover timeline
 
 | Time | Event |
 |---|---|
-| T+0 s | `ALTER AVAILABILITY GROUP FAILOVER` issued on a SYNCHRONIZED secondary |
-| T+~1 s | Target secondary atomically becomes PRIMARY; old primary demotes to SECONDARY in-place |
+| T+0 s | The AG is taken offline on the old primary, then `ALTER AVAILABILITY GROUP FAILOVER` is issued on a SYNCHRONIZED secondary |
+| T+~1 s | Target secondary becomes PRIMARY |
 | T+~2 s | Operator detects role change; updates `status.primaryReplica`; listener Service re-points via `ag-role=primary` label |
 | T+~10 s | Demoted replica re-establishes database mirroring session with the new primary |
 | T+~60 s | All replicas HEALTHY + SYNCHRONIZED |
 
-No pod is killed — the old primary stays running and transitions to SECONDARY. Recovery time is dominated by the demoted replica re-synchronizing its databases with the new primary.
+During a rollout or a pod deletion the old primary's pod is then restarted. Recovery time is dominated by the demoted replica re-synchronizing its databases with the new primary.
 
 ### Typical unplanned failover timeline
 
@@ -345,7 +430,7 @@ kubectl patch sqlag mssql-ag --type=merge -p '{"spec":{"storage":{"dataVolumeSiz
 
 **Admission time:** the validating webhook allows `spec.storage.dataVolumeSize` to increase only when the bound StorageClass (explicit `storageClassName`, or the cluster's default StorageClass when unset) has `allowVolumeExpansion: true`. Decreases are always rejected — Kubernetes cannot shrink a PVC.
 
-**Reconcile time:** on every reconcile the operator compares each replica's PVC size against `spec.storage.dataVolumeSize` and patches `spec.resources.requests.storage` directly on any PVC that is smaller than desired. This is a defense-in-depth check independent of the webhook (which is not enabled by the bundled `dist/install.yaml` — see [Admission Webhooks](#admission-webhooks)): if the bound StorageClass doesn't support expansion, the operator does not attempt the patch and instead surfaces a `StorageResizing=False` condition with reason `ExpansionUnsupported`. For a `SQLServerAvailabilityGroup`, every replica's PVC is patched — there is no rolling/staged resize; all replicas grow together.
+**Reconcile time:** on every reconcile the operator compares each replica's PVC size against `spec.storage.dataVolumeSize` and patches `spec.resources.requests.storage` directly on any PVC that is smaller than desired. This is a defense-in-depth check independent of the webhook (which can be disabled — see [Admission Webhooks](#admission-webhooks)): if the bound StorageClass doesn't support expansion, the operator does not attempt the patch and instead surfaces a `StorageResizing=False` condition with reason `ExpansionUnsupported`. For a `SQLServerAvailabilityGroup`, every replica's PVC is patched — there is no rolling/staged resize; all replicas grow together.
 
 **Status:** `status.conditions[type=StorageResizing]` reflects progress:
 
@@ -370,6 +455,7 @@ When deployed via `make deploy` (or any kustomize overlay that includes `config/
 | `spec.agName` | Renaming a live AG requires `ALTER AVAILABILITY GROUP MODIFY NAME`, which is not supported by the reconciler |
 | `spec.clusterType` | Switching `NONE`\u2194`EXTERNAL` on a running AG silently breaks failover and listener behaviour |
 | `spec.edition` | A SQL Server edition change requires a full reinstall of the binary |
+| `spec.endpointPort` | Every replica's endpoint and endpoint URL would have to change together, which is not supported by the reconciler |
 | `spec.storage.storageClassName` / `accessModes` | PVC recreation is not supported in v1alpha1 |
 | `spec.storage.dataVolumeSize` | Decreases are always rejected (Kubernetes cannot shrink a PVC); increases are accepted when the bound StorageClass supports expansion — see [Volume Expansion](#volume-expansion) |
 
@@ -377,13 +463,14 @@ When deployed via `make deploy` (or any kustomize overlay that includes `config/
 
 - `spec.agName` must match `^[A-Za-z_][A-Za-z0-9_]*$` (valid SQL identifier).
 - At least one replica is required; **removing** an existing replica is rejected (drop from AG, endpoint grant removal, and PVC cleanup are not automated).
+- New replicas must be added at the end of `spec.replicas`; the operator then adds them to the AG and seeds their databases. Changing the order is rejected, because settings belong to pods by position.
 - `automaticFailover.failoverThresholdSeconds` \u2265 10 when set (prevents spurious failovers from transient probe flaps).
 - `listener.port` must be in 1\u201365535 when specified.
 - `saPasswordSecretRef.name` and `.key` are both required.
 
 `SQLServerInstance` is validated with the same pattern: `edition`, `storage.storageClassName`, and `storage.accessModes` are immutable after creation; `storage.dataVolumeSize` may only increase, gated on StorageClass expansion support (see [Volume Expansion](#volume-expansion)).
 
-Webhook certificates are provisioned by cert-manager (see `config/certmanager/`) and injected into the `ValidatingWebhookConfiguration` via the standard `cert-manager.io/inject-ca-from` annotation. The webhook is not enabled by the bundled `dist/install.yaml`; use the kustomize overlay if you want admission-time validation.
+Webhook certificates are provisioned by cert-manager (see `config/certmanager/`) and injected into the `ValidatingWebhookConfiguration` via the standard `cert-manager.io/inject-ca-from` annotation. `dist/install.yaml` includes the webhook. To run without it, set `ENABLE_WEBHOOKS=false` on the manager and delete the `ValidatingWebhookConfiguration`; otherwise the API server rejects every change to these resources.
 
 ## API Reference
 
@@ -424,11 +511,14 @@ Webhook certificates are provisioned by cert-manager (see `config/certmanager/`)
 | `automaticFailover.failoverThresholdSeconds` | int32 | `30` | Seconds the primary must be continuously unhealthy before an automatic failover is triggered (minimum 10) |
 | `automaticFailover.healthThreshold` | string | `system` | SQL Server internal health sensitivity: `system` (default), `resource`, or `query_processing` — see [Automatic Failover](#automatic-failover) |
 | `requiredSynchronizedSecondariesToCommit` | int32 | — | Sets `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT`; guarantees N synchronous secondaries have hardened the log before commit. Must be `<= (SynchronousCommit replicas - 1)`. See [Automatic Failover](#automatic-failover) |
+| `unavailableSecondaryPolicy` | string | `BlockWrites` | `BlockWrites` or `AllowWrites`: whether the primary may continue without a lost synchronous secondary, see [Allowing writes without a lost secondary](#allowing-writes-without-a-lost-secondary-unavailablesecondarypolicy) |
 | `listener` | ListenerSpec | — | Read-write Service pointing at the current PRIMARY |
 | `readOnlyListener` | ListenerSpec | — | Read-only Service pointing at readable SECONDARY replicas |
 | `resources` | ResourceRequirements | — | CPU and memory requests/limits per replica |
 | `nodeSelector` | map[string]string | — | Node label constraints for all replica pods |
 | `tolerations` | []Toleration | — | Pod tolerations for all replica pods |
+| `timezone` | string | — | `TZ` environment variable for every replica (for example `Europe/Berlin`); UTC when unset. Changing it restarts the replicas one at a time |
+| `additionalEnvVars` | []EnvVar | — | Extra environment variables for every replica. Variables the operator manages (such as `MSSQL_SA_PASSWORD` and `AG_NAME`) are rejected. Changing them restarts the replicas one at a time |
 
 **AGReplicaSpec fields:**
 
@@ -447,17 +537,18 @@ Webhook certificates are provisioned by cert-manager (see `config/certmanager/`)
 | `primaryReplica` | string | Pod name of the current PRIMARY replica |
 | `phase` | string | Overall lifecycle phase |
 | `bootstrapAttempts` | int32 | Number of DROP-and-recreate bootstrap retries; resets to `0` on success and caps at 3 before surfacing `BootstrapFailed` |
+| `degradedReplicas` | []string | Synchronous replicas that are asynchronous for now and are not promoted (`unavailableSecondaryPolicy: AllowWrites`) |
 | `replicaStatuses` | []AGReplicaStatus | Per-replica role, synchronization state, and connectivity |
 | `conditions` | []Condition | Includes `BootstrapFailed` when the circuit breaker trips after repeated bootstrap failures |
 
-## Testing Failover
+## Testing
 
-See [testing.md](testing.md) for full details on test plans, scripts, and load testing under TPC-C.
+See [testing.md](testing.md) for all tests: the unit tests, the e2e suite, the failover scenarios with and without TPC-C load, and the lifecycle scenarios (pod template changes, operator upgrades, recreating the AG, adding a replica, interrupted seeding).
 
-A quick smoke test using `test-ag-failover.sh`:
+A quick smoke test using `test-ag-failover.sh`, run from the repository root:
 
 ```bash
-./test-ag-failover.sh all
+./testing/test-ag-failover.sh all
 ```
 
 This deploys a three-replica AG, seeds a test database, and exercises both planned and unplanned failover with health checks at every state transition.
@@ -465,8 +556,9 @@ This deploys a three-replica AG, seeds a test database, and exercises both plann
 Additional helpers under `testing/`:
 
 - `setup-tpcc.sh` — restores the 5 GB `TPCC-5G.bak` from Azure Blob into the current primary, switches the database to FULL recovery, adds it to the AG, and waits for all three replicas to report `SYNCHRONIZED`.
-- `test-d-slow-failover.sh` — drives the slow-failover scenario used to validate the `failoverThresholdSeconds` timer and the NOT SYNCHRONIZING recovery ladder under a non-crash primary degradation.
-- `wait-synchronized.sh` — dynamically discovers the current primary (via `status.primaryReplica`) before polling `sys.dm_hadr_availability_replica_states`, so it keeps working after unplanned failovers rotate the role off `mssql-ag-0`.
+- `test-d-slow-failover.sh` — cordons the primary's node and force-deletes its pod, so that failover happens only after `failoverThresholdSeconds`.
+- `write-check.sh` — checks that no confirmed write is lost during a test and measures how long writes pause.
+- `wait-synchronized.sh` — finds the current primary by asking each replica before polling `sys.dm_hadr_availability_replica_states`, so it keeps working after unplanned failovers rotate the role off `mssql-ag-0`.
 
 ## Troubleshooting
 
@@ -530,18 +622,35 @@ sqlcmd -S localhost,1433 -U sa -P 'YourStrong!Passw0rd' -Q \
        ON rs.replica_id = drs.replica_id AND drs.is_local = 0
    ORDER BY rs.role_desc, r.replica_server_name"
 
-# Automatic seeding progress (rows disappear when complete)
+# Automatic seeding history and state
 sqlcmd -S localhost,1433 -U sa -P 'YourStrong!Passw0rd' -Q \
-  "SELECT r.replica_server_name, das.current_state,
-          das.transferred_size_bytes
+  "SELECT r.replica_server_name, das.current_state, das.failure_state_desc,
+          das.start_time, das.completion_time
    FROM sys.dm_hadr_automatic_seeding das
-   JOIN sys.availability_replicas r ON das.remote_id = r.replica_id"
+   JOIN sys.availability_replicas r ON das.ag_remote_replica_id = r.replica_id"
 
 # Connect directly to a specific pod (bypass listener)
 kubectl port-forward pod/mssql-ag-1 14331:1433 &
 sqlcmd -S localhost,14331 -U sa -P 'YourStrong!Passw0rd' \
   -Q "SELECT @@SERVERNAME, role_desc FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1"
 kill %1
+```
+
+### Availability Group — restart an interrupted seed
+
+<a id="restart-an-interrupted-seed"></a>
+
+The operator restarts an interrupted seed itself, up to three times. It drops only a copy that is still `RESTORING`, never joined the AG, and appeared when a seed recorded on the primary started, so a backup that you restore by hand is left alone. In all other cases it sets the condition `ReplicaRecoveryFailed` with reason `SeedingInterrupted` and leaves the replica to you.
+
+Check the replica's error log first: running out of memory (Msg 701) is a common cause, and the next seed fails the same way until you raise the container memory limit. Seeding needs memory on top of `memory.memorylimitmb`, so leave a wide margin between the two: in tests 1 GiB was not enough and 4 GiB was.
+
+```sql
+-- On the replica named in the condition: the copy is incomplete and still RESTORING
+DROP DATABASE [mydb];
+
+-- On the primary: cancel the old seed, then start a new one
+ALTER AVAILABILITY GROUP [AG1] MODIFY REPLICA ON N'mssql-ag-2' WITH (SEEDING_MODE = MANUAL);
+ALTER AVAILABILITY GROUP [AG1] MODIFY REPLICA ON N'mssql-ag-2' WITH (SEEDING_MODE = AUTOMATIC);
 ```
 
 ### Availability Group — failover
@@ -589,7 +698,7 @@ kubectl apply -f config/crd/bases/sql.mssql.microsoft.com_sqlserverinstances.yam
 # Run unit tests
 make test
 
-# Run end-to-end tests against the current kubeconfig context
+# Run the e2e suite in a Kind cluster; read testing.md first, it uses the current kubeconfig context
 make test-e2e
 
 # Regenerate CRDs and RBAC after editing *_types.go

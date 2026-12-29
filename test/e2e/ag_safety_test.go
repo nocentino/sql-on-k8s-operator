@@ -22,11 +22,14 @@ package e2e
 
 import (
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	"github.com/anocentino/sql-on-k8s-operator/test/utils"
 )
 
 var _ = Describe("AG Safety Checks", Ordered, Label("ag", "safety"), func() {
@@ -37,27 +40,22 @@ var _ = Describe("AG Safety Checks", Ordered, Label("ag", "safety"), func() {
 		waitForAGBootstrap("mssql-ag", 10*time.Minute)
 	})
 
-	Context("Unsafe failover prevention", func() {
-		It("should reject a FORCE_FAILOVER_ALLOW_DATA_LOSS on a non-critical secondary", func() {
-			By("verifying mssql-ag-1 is SECONDARY (not in RESOLVING state)")
+	Context("Single primary", func() {
+		It("should have exactly one PRIMARY, matching the CR status", func() {
 			Eventually(func(g Gomega) {
-				out, err := execSQL("mssql-ag-1", `SET NOCOUNT ON;
+				var primaries []string
+				for _, pod := range []string{"mssql-ag-0", "mssql-ag-1", "mssql-ag-2"} {
+					out, err := execSQL(pod, `SET NOCOUNT ON;
 SELECT rs.role_desc FROM sys.availability_groups ag
 JOIN sys.dm_hadr_availability_replica_states rs ON ag.group_id = rs.group_id
 WHERE ag.name = 'AG1' AND rs.is_local = 1`)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(strings.TrimSpace(out)).To(Equal("SECONDARY"))
+					g.Expect(err).NotTo(HaveOccurred())
+					if strings.TrimSpace(out) == "PRIMARY" {
+						primaries = append(primaries, pod)
+					}
+				}
+				g.Expect(primaries).To(Equal([]string{getAGPrimary("mssql-ag")}))
 			}, 2*time.Minute, 5*time.Second).Should(Succeed())
-
-			By("confirming FORCE_FAILOVER_ALLOW_DATA_LOSS is possible but requires explicit intent")
-			// This test documents that forced failover IS a SQL Server command — the operator must
-			// only issue it under explicit CR annotations or conditions.
-			// We verify the AG is in a healthy state where forced failover would be unnecessary.
-			out, err := execSQL("mssql-ag-0", `SET NOCOUNT ON;
-SELECT COUNT(*) FROM sys.dm_hadr_availability_replica_states
-WHERE role_desc = 'PRIMARY'`)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(out).To(ContainSubstring("1"), "AG should have exactly 1 PRIMARY")
 		})
 
 		It("should maintain quorum: all 3 replicas visible from the primary", func() {
@@ -148,24 +146,27 @@ SELECT COUNT(*) FROM testdb.dbo.t WHERE val = 'sentinel-safety-check'`)
 	})
 
 	Context("Partially reconciled topology protection", func() {
-		It("should not bootstrap AG when fewer than minReplicas pods are ready", func() {
-			// This test validates that the reconciler correctly requeues when pods
-			// are not yet ready, rather than proceeding with partial topology.
-			// Verified by checking that InitializationComplete stays false
-			// until ALL pods in the spec are ready — enforced by the bootstrapAG
-			// readiness gate loop.
-			By("confirming all 3 AG pods are ready before any topology change")
-			for i := 0; i < 3; i++ {
-				waitForPodReady("mssql-ag-0", 2*time.Minute)
-				waitForPodReady("mssql-ag-1", 2*time.Minute)
-				waitForPodReady("mssql-ag-2", 2*time.Minute)
-			}
+		It("should not bootstrap an AG whose pods are not ready", func() {
+			DeferCleanup(func() {
+				_ = exec.Command("kubectl", "delete", "sqlag", "mssql-ag-pending", "-n", agNamespace, "--ignore-not-found=true").Run()
+				_ = exec.Command("kubectl", "delete", "pvc", "-l", "app=mssql-ag-pending", "-n", agNamespace).Run()
+			})
+			By("creating an AG whose pods cannot be scheduled")
+			applyYAML(agPendingCRYAML)
+			Eventually(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "get", "pod", "mssql-ag-pending-0", "-n", agNamespace,
+					"-o", "jsonpath={.status.phase}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(Equal("Pending"))
+			}, 2*time.Minute, 5*time.Second).Should(Succeed())
 
-			By("verifying AG is initialized (all pods were ready before bootstrap ran)")
-			out, err := execSQL("mssql-ag-0", `SET NOCOUNT ON;
-SELECT COUNT(*) FROM sys.availability_groups WHERE name = 'AG1'`)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(out).To(ContainSubstring("1"), "AG1 should exist")
+			By("verifying the AG is never reported as initialized")
+			Consistently(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "get", "sqlag", "mssql-ag-pending", "-n", agNamespace,
+					"-o", "jsonpath={.status.initializationComplete}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).NotTo(Equal("true"))
+			}, 45*time.Second, 5*time.Second).Should(Succeed())
 		})
 	})
 })

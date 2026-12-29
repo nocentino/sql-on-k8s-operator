@@ -32,6 +32,9 @@ go.work
 # Testing logs and generated artifacts
 testing/logs/
 
+# Storage token for testing/setup-tpcc.sh
+testing/.env
+
 # Task notes and plans
 tasks/*
 logs/*

@@ -20,11 +20,23 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// isDataPVCFor requires a numeric suffix so "mssql" does not claim the PVCs of "mssql-ag".
+func isDataPVCFor(pvcName, crName string) bool {
+	ordinal, ok := strings.CutPrefix(pvcName, "mssql-data-"+crName+"-")
+	if !ok {
+		return false
+	}
+	_, err := strconv.ParseUint(ordinal, 10, 31)
+	return err == nil
+}
 
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 

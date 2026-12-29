@@ -22,8 +22,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +42,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -91,6 +92,8 @@ const (
 	// Defined as a named constant to satisfy goconst and give callsites a self-documenting name.
 	agClusterTypeNone = "NONE"
 
+	agHealthy = "HEALTHY"
+
 	// maxBilateralRestarts caps how many bilateral HADR endpoint restarts the
 	// operator issues against a single stuck secondary before giving up and
 	// surfacing a ReplicaRecoveryFailed condition for operator intervention.
@@ -116,16 +119,16 @@ type bilateralRestartState struct {
 	lastAttempt time.Time
 }
 
-// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=core,resources=pods/exec,verbs=create
-// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch
+// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=core,resources=persistentvolumes,verbs=get;list;watch;patch
 
 // Reconcile drives the desired state of a SQLServerAvailabilityGroup.
@@ -180,25 +183,16 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 		return ctrl.Result{}, fmt.Errorf("could not reconcile AG StatefulSet: %w", err)
 	}
 
-	// 3. Reconcile headless service for pod DNS
-	if err := r.reconcileAGHeadlessService(ctx, ag); err != nil {
-		return ctrl.Result{}, fmt.Errorf("could not reconcile AG headless service: %w", err)
-	}
-
-	// 4. Reconcile listener services
-	if ag.Spec.Listener != nil {
-		if err := r.reconcileListenerService(ctx, ag); err != nil {
-			return ctrl.Result{}, fmt.Errorf("could not reconcile AG listener service: %w", err)
-		}
-	}
-	if ag.Spec.ReadOnlyListener != nil {
-		if err := r.reconcileReadOnlyListenerService(ctx, ag); err != nil {
-			return ctrl.Result{}, fmt.Errorf("could not reconcile AG read-only listener service: %w", err)
-		}
+	// 3-4. Reconcile the headless service (pod DNS) and the listener services
+	if err := r.reconcileAGServices(ctx, ag); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// 5. Bootstrap the AG (idempotent): certificates, endpoints, CREATE AG, JOIN
 	if !ag.Status.InitializationComplete {
+		if err := r.restartOutdatedBeforeBootstrap(ctx, ag); err != nil {
+			return ctrl.Result{}, fmt.Errorf("could not apply the new pod template: %w", err)
+		}
 		result, err := r.bootstrapAG(ctx, ag)
 		if err != nil {
 			log.Error(err, "AG bootstrap failed; will retry")
@@ -215,12 +209,22 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 	}
 
 	// 6. Update AG status (replica roles, sync states)
-	if err := r.updateAGStatus(ctx, ag); err != nil {
+	observations, err := r.updateAGStatus(ctx, ag)
+	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("could not update AG status: %w", err)
 	}
 
+	// 6a. Fence stale primaries, then apply pod template changes one replica at a time.
+	rolloutActed, rolloutPending, err := r.reconcileTopology(ctx, ag, observations)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("could not reconcile AG rollout: %w", err)
+	}
+	if rolloutActed {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+
 	// 6b. Enforce REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT when configured.
-	if err := r.reconcileRequiredSyncSecondaries(ctx, ag); err != nil {
+	if err := r.reconcileRequiredSyncSecondaries(ctx, ag, observations); err != nil {
 		log.Info("Could not reconcile requiredSynchronizedSecondariesToCommit; will retry next cycle", "err", err)
 	}
 
@@ -228,7 +232,7 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 	// reconcileFailover checks whether the primary pod is NotReady and, if it has
 	// been NotReady for longer than the configured threshold, promotes the best
 	// synchronous secondary. It returns a non-zero RequeueAfter while it is waiting.
-	if result, err := r.reconcileFailover(ctx, ag); err != nil {
+	if result, err := r.reconcileFailover(ctx, ag, observations); err != nil {
 		return ctrl.Result{}, err
 	} else if result.RequeueAfter > 0 {
 		return result, nil
@@ -244,7 +248,7 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 	var hadResolving bool
 	if effectiveClusterType(ag.Spec.ClusterType) != agClusterTypeNone {
 		var rserr error
-		hadResolving, rserr = r.reconcileResolvingReplicas(ctx, ag)
+		hadResolving, rserr = r.reconcileResolvingReplicas(ctx, ag, observations)
 		if rserr != nil {
 			log.Error(rserr, "Could not reconcile RESOLVING replicas; will retry on next poll")
 		}
@@ -290,23 +294,49 @@ func (r *SQLServerAvailabilityGroupReconciler) Reconcile(ctx context.Context, re
 	// 5s gives the endpoint restart escalation logic (15s→secondary, 30s→bilateral)
 	// visibility into recovery progress and catches successful autonomous transitions
 	// (RESOLVING→SECONDARY) quickly without hammering SQL.
-	if hadResolving || hadNotSynchronizing {
+	if hadResolving || hadNotSynchronizing || rolloutPending {
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
-	// Requeue periodically to keep status fresh; failover detection is event-driven
-	// via pod readiness watches (see SetupWithManager).
-	return ctrl.Result{RequeueAfter: 60 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: healthyPoll(ag)}, nil
+}
+
+// healthyPoll is short with automatic failover: a crash is noticed through pod readiness watches
+// (see SetupWithManager), but a frozen primary stays Ready for another 30 to 45 s.
+func healthyPoll(ag *sqlv1alpha1.SQLServerAvailabilityGroup) time.Duration {
+	if af := ag.Spec.AutomaticFailover; af != nil && af.Enabled {
+		return 15 * time.Second
+	}
+	return 60 * time.Second
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) reconcileTopology(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation,
+) (acted, pending bool, err error) {
+	if !ag.Status.InitializationComplete {
+		return false, false, nil
+	}
+	saPassword, err := r.getSAPassword(ctx, ag)
+	if err != nil {
+		return false, false, err
+	}
+	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
+	fenceStalePrimaries(ctx, ag, exec, saPassword, observations)
+	acted, pending, err = r.reconcileRollout(ctx, ag, exec, saPassword, observations)
+	if err != nil || acted {
+		return acted, pending, err
+	}
+	// Also while a rollout is pending: it may be waiting for a replica that has yet to join.
+	waiting, err := r.reconcileReplicas(ctx, ag, exec, saPassword, observations)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Could not apply spec.replicas; will retry")
+	}
+	return false, pending || waiting, nil
 }
 
 // reconcileAGConfigMap ensures an mssql.conf ConfigMap with hadr.hadrenabled=1 exists.
 func (r *SQLServerAvailabilityGroupReconciler) reconcileAGConfigMap(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
 	cmName := ag.Name + "-mssql-conf"
-	conf := make(map[string]string)
-	maps.Copy(conf, ag.Spec.MSSQLConf)
-	// Always enable HADR
-	conf["hadr.hadrenabled"] = "1"
-
-	desired := buildMSSQLConf(conf)
+	desired := agMSSQLConf(ag)
 	cm := &corev1.ConfigMap{}
 	err := r.Get(ctx, types.NamespacedName{Name: cmName, Namespace: ag.Namespace}, cm)
 	if errors.IsNotFound(err) {
@@ -359,7 +389,27 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileAGStatefulSet(ctx contex
 	sts.Spec.Template.Spec.Containers[0].ReadinessProbe = desired.Spec.Template.Spec.Containers[0].ReadinessProbe
 	sts.Spec.Template.Spec.NodeSelector = desired.Spec.Template.Spec.NodeSelector
 	sts.Spec.Template.Spec.Tolerations = desired.Spec.Template.Spec.Tolerations
+	sts.Spec.Template.Spec.TerminationGracePeriodSeconds = desired.Spec.Template.Spec.TerminationGracePeriodSeconds
+	sts.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
+	syncConfigHash(&sts.Spec.Template, desired.Spec.Template)
 	return r.Update(ctx, sts)
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) reconcileAGServices(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
+	if err := r.reconcileAGHeadlessService(ctx, ag); err != nil {
+		return fmt.Errorf("could not reconcile AG headless service: %w", err)
+	}
+	if ag.Spec.Listener != nil {
+		if err := r.reconcileListenerService(ctx, ag); err != nil {
+			return fmt.Errorf("could not reconcile AG listener service: %w", err)
+		}
+	}
+	if ag.Spec.ReadOnlyListener != nil {
+		if err := r.reconcileReadOnlyListenerService(ctx, ag); err != nil {
+			return fmt.Errorf("could not reconcile AG read-only listener service: %w", err)
+		}
+	}
+	return nil
 }
 
 // reconcileAGHeadlessService creates the headless Service for AG pod DNS.
@@ -377,8 +427,11 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileAGHeadlessService(ctx co
 			ObjectMeta: metav1.ObjectMeta{Name: svcName, Namespace: ag.Namespace, Labels: labels},
 			Spec: corev1.ServiceSpec{
 				ClusterIP: "None",
-				Selector:  labels,
-				Ports:     desiredPorts,
+				// Replicas must resolve each other to synchronize, which happens before a pod is Ready.
+				PublishNotReadyAddresses: true,
+
+				Selector: labels,
+				Ports:    desiredPorts,
 			},
 		}
 		if err2 := controllerutil.SetControllerReference(ag, newSvc, r.Scheme); err2 != nil {
@@ -394,6 +447,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileAGHeadlessService(ctx co
 	patch := client.MergeFrom(svc.DeepCopy())
 	svc.Spec.Selector = labels
 	svc.Spec.Ports = desiredPorts
+	svc.Spec.PublishNotReadyAddresses = true
 	return r.Patch(ctx, svc, patch)
 }
 
@@ -430,7 +484,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileListenerService(ctx cont
 			// cannot accidentally route traffic to a secondary.
 			PublishNotReadyAddresses: true,
 			Ports: []corev1.ServicePort{
-				{Name: "mssql", Port: listenerPort, TargetPort: intstr.FromInt32(listenerPort)},
+				{Name: "mssql", Port: listenerPort, TargetPort: intstr.FromInt32(1433)},
 			},
 		},
 	}
@@ -487,7 +541,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileReadOnlyListenerService(
 			// read-only clients.
 			PublishNotReadyAddresses: true,
 			Ports: []corev1.ServicePort{
-				{Name: "mssql", Port: listenerPort, TargetPort: intstr.FromInt32(listenerPort)},
+				{Name: "mssql", Port: listenerPort, TargetPort: intstr.FromInt32(1433)},
 			},
 		},
 	}
@@ -518,20 +572,11 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileReadOnlyListenerService(
 //   - "readable-secondary" — a non-primary pod whose spec marks it as readableSecondary: true
 //   - "secondary"          — all other non-primary pods
 //
-// Primary detection uses the live SQL query result (replicaRoles map) first, then falls back
-// to ag.Status.PrimaryReplica so that secondary pod labeling still works even when the DMV
-// query returns an empty result on a secondary (e.g. when synchronization_health is NOT_HEALTHY).
-func (r *SQLServerAvailabilityGroupReconciler) reconcilePodLabels(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, replicaRoles map[string]string) error {
+// Primary detection uses ag.Status.PrimaryReplica, which updateAGStatus resolves from live SQL state.
+func (r *SQLServerAvailabilityGroupReconciler) reconcilePodLabels(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
 	log := logf.FromContext(ctx)
 
-	// Determine primary pod: prefer live SQL query result, fall back to status field.
 	primaryPod := ag.Status.PrimaryReplica
-	for podName, role := range replicaRoles {
-		if role == agRolePrimary {
-			primaryPod = podName
-			break
-		}
-	}
 
 	// Build a lookup from pod name → readableSecondary flag from the spec.
 	readableByPod := make(map[string]bool, len(ag.Spec.Replicas))
@@ -592,7 +637,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcilePodLabels(ctx context.Co
 	return nil
 }
 
-// joinSecondaries runs ALTER AVAILABILITY GROUP JOIN on every secondary pod (index 1..N-1)
+// joinSecondaries runs ALTER AVAILABILITY GROUP JOIN on every pod except the primary
 // and, for CLUSTER_TYPE = EXTERNAL, immediately transitions each replica from RESOLVING
 // to SECONDARY via ALTER AVAILABILITY GROUP SET (ROLE = SECONDARY).
 //
@@ -602,12 +647,14 @@ func (r *SQLServerAvailabilityGroupReconciler) joinSecondaries(
 	ctx context.Context,
 	ag *sqlv1alpha1.SQLServerAvailabilityGroup,
 	exec *sqlutil.Executor,
-	saPassword, clusterType string,
+	saPassword, clusterType, primaryPod string,
 ) ctrl.Result {
 	log := logf.FromContext(ctx)
-	replicas := ag.Spec.Replicas
-	for i := 1; i < len(replicas); i++ {
+	for i := range ag.Spec.Replicas {
 		secondaryPod := podNameForReplica(ag, i)
+		if secondaryPod == primaryPod {
+			continue
+		}
 		if _, err := exec.ExecSQL(ctx, ag.Namespace, secondaryPod, containerName, saPassword,
 			sqlutil.JoinAGSQL(ag.Spec.AGName, clusterType)); err != nil {
 			log.Error(err, "Could not join AG on secondary", "pod", secondaryPod)
@@ -617,20 +664,12 @@ func (r *SQLServerAvailabilityGroupReconciler) joinSecondaries(
 		if clusterType != agClusterTypeNone {
 			// Transition from RESOLVING → SECONDARY so SQL Server reports the replica
 			// as SECONDARY+CONNECTED and the operator's health monitoring can proceed.
-			// The AG resource on the secondary may not be online immediately after JOIN,
-			// so retry a few times with a short delay (Msg 41104).
-			var setRoleErr error
-			for attempt := 1; attempt <= 3; attempt++ {
-				if _, setRoleErr = exec.ExecSQL(ctx, ag.Namespace, secondaryPod, containerName, saPassword,
-					sqlutil.SetRoleToSecondarySQL(ag.Spec.AGName)); setRoleErr == nil {
-					break
-				}
-				log.Info("SET(ROLE=SECONDARY) not ready yet, retrying", "pod", secondaryPod, "attempt", attempt, "err", setRoleErr)
-				time.Sleep(time.Duration(attempt*5) * time.Second)
-			}
-			if setRoleErr != nil {
-				log.Error(setRoleErr, "Could not set secondary role on secondary", "pod", secondaryPod)
-				return ctrl.Result{RequeueAfter: 15 * time.Second}
+			// The AG resource on the secondary may not be online immediately after JOIN
+			// (Msg 41104), so requeue and try again.
+			if _, err := exec.ExecSQL(ctx, ag.Namespace, secondaryPod, containerName, saPassword,
+				sqlutil.SetRoleToSecondarySQL(ag.Spec.AGName)); err != nil {
+				log.Info("SET(ROLE=SECONDARY) not ready yet, will retry", "pod", secondaryPod, "err", err)
+				return ctrl.Result{RequeueAfter: 5 * time.Second}
 			}
 			log.Info("Set SECONDARY role on secondary", "pod", secondaryPod)
 		}
@@ -676,8 +715,11 @@ func (r *SQLServerAvailabilityGroupReconciler) joinDatabasesOnSecondaries(
 	}
 
 	// For each secondary, join each database using the idempotent command.
-	for i := 1; i < len(ag.Spec.Replicas); i++ {
+	for i := range ag.Spec.Replicas {
 		secondaryPod := podNameForReplica(ag, i)
+		if secondaryPod == primaryPod {
+			continue
+		}
 		for _, dbName := range databases {
 			if _, joinErr := exec.ExecSQL(ctx, ag.Namespace, secondaryPod, containerName, saPassword,
 				sqlutil.JoinDatabaseToAGSQL(dbName, ag.Spec.AGName)); joinErr != nil {
@@ -696,7 +738,7 @@ func (r *SQLServerAvailabilityGroupReconciler) joinDatabasesOnSecondaries(
 //  2. On each replica: create master key, certificate, HADR endpoint, backup cert
 //  3. Transfer each cert to every other pod via SPDY streaming (ReadFileFromPod/WriteFileToPod)
 //  4. Cross-restore peer certs, create logins, grant endpoint connect
-//  5. On primary (pod-0): CREATE AVAILABILITY GROUP
+//  5. On the primary (pod-0 for a new AG): CREATE AVAILABILITY GROUP
 //  6. On secondaries: JOIN AVAILABILITY GROUP
 func (r *SQLServerAvailabilityGroupReconciler) bootstrapAG(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -707,16 +749,8 @@ func (r *SQLServerAvailabilityGroupReconciler) bootstrapAG(ctx context.Context, 
 	}
 
 	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
-	endpointPort := ag.Spec.EndpointPort
-	if endpointPort == 0 {
-		endpointPort = 5022
-	}
+	endpointPort := agEndpointPort(ag)
 	replicas := ag.Spec.Replicas
-	headlessDomain := fmt.Sprintf("%s-headless.%s.svc.cluster.local", ag.Name, ag.Namespace)
-	masterKeyPw, err := r.getOrCreateMasterKeyPassword(ctx, ag)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("could not obtain master key password: %w", err)
-	}
 
 	// Step 1: Wait for all pods to be ready
 	for i := range replicas {
@@ -727,76 +761,9 @@ func (r *SQLServerAvailabilityGroupReconciler) bootstrapAG(ctx context.Context, 
 		}
 	}
 
-	// Step 2: Create master key, certificate, and HADR endpoint on every replica.
-	// Backup the DER-encoded cert to a well-known path on that pod's own PVC.
-	for i := range replicas {
-		podName := podNameForReplica(ag, i)
-		certName := certNameForPod(podName)
-		backupPath := fmt.Sprintf("/var/opt/mssql/data/%s.cer", certName)
-		for _, q := range []string{
-			sqlutil.CreateMasterKeySQL(masterKeyPw),
-			sqlutil.CreateCertificateSQL(certName, podName+" AG Certificate", backupPath),
-			sqlutil.CreateEndpointSQL(agEndpointName, certName, endpointPort),
-		} {
-			if _, err := exec.ExecSQL(ctx, ag.Namespace, podName, containerName, saPassword, q); err != nil {
-				return ctrl.Result{}, fmt.Errorf("cert/endpoint setup failed on %s: %w", podName, err)
-			}
-		}
-		log.Info("Created cert and endpoint", "pod", podName)
-	}
-
-	// Step 3: For each (source, target) pair, transfer the source cert file into the
-	// target pod using SPDY streaming (ReadFileFromPod → WriteFileToPod).
-	// This avoids any shared-storage requirement between pods.
-	for j := range replicas {
-		sourcePod := podNameForReplica(ag, j)
-		sourceCertName := certNameForPod(sourcePod)
-		sourceCertPath := fmt.Sprintf("/var/opt/mssql/data/%s.cer", sourceCertName)
-
-		certBytes, err := exec.ReadFileFromPod(ctx, ag.Namespace, sourcePod, containerName, sourceCertPath)
-		if err != nil {
-			log.Error(err, "Could not read cert from pod", "pod", sourcePod)
-			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-		}
-
-		for i := range replicas {
-			if i == j {
-				continue
-			}
-			targetPod := podNameForReplica(ag, i)
-			destPath := fmt.Sprintf("/var/opt/mssql/data/%s.cer", sourceCertName)
-			if err := exec.WriteFileToPod(ctx, ag.Namespace, targetPod, containerName, destPath, certBytes); err != nil {
-				log.Error(err, "Could not write cert to pod", "source", sourcePod, "target", targetPod)
-				return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-			}
-		}
-	}
-
-	// Step 4: On each target pod, import all peer public certs, create cert-based
-	// server logins, and grant CONNECT on the HADR endpoint.
-	// SQL Server HADR auth flow: connecting peer presents its cert → local instance
-	// validates it against the stored public cert → grants access via cert login.
-	for i := range replicas {
-		targetPod := podNameForReplica(ag, i)
-		for j := range replicas {
-			if i == j {
-				continue
-			}
-			sourcePod := podNameForReplica(ag, j)
-			sourceCertName := certNameForPod(sourcePod)
-			destPath := fmt.Sprintf("/var/opt/mssql/data/%s.cer", sourceCertName)
-			loginName := fmt.Sprintf("%s_login", strings.ReplaceAll(sourcePod, "-", "_"))
-			for _, q := range []string{
-				sqlutil.RestoreCertificateSQL(sourceCertName, destPath),
-				sqlutil.CreateLoginFromCertSQL(loginName, sourceCertName),
-				sqlutil.GrantEndpointConnectSQL(agEndpointName, loginName),
-			} {
-				if _, err := exec.ExecSQL(ctx, ag.Namespace, targetPod, containerName, saPassword, q); err != nil {
-					log.Error(err, "Could not set up peer cert auth", "target", targetPod, "source", sourcePod)
-					return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-				}
-			}
-		}
+	// Steps 2-4: Endpoints, certificates and the trust between replicas.
+	if err := r.ensureEndpointTrust(ctx, ag, exec, saPassword); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Step 5: Verify all replica HADR endpoints are TCP-reachable before creating the AG.
@@ -808,12 +775,14 @@ func (r *SQLServerAvailabilityGroupReconciler) bootstrapAG(ctx context.Context, 
 	// permanently DISCONNECTED. By verifying TCP connectivity from the controller pod
 	// (which uses the same CoreDNS) before issuing CREATE AG, we guarantee that DNS is
 	// already available when SQL Server makes its first connection attempt.
-	primaryPod := fmt.Sprintf("%s-0", ag.Name)
-	hadrPort := fmt.Sprintf("%d", endpointPort)
+	replicaInputs := make([]sqlutil.AGReplicaInput, len(replicas))
 	for i := range replicas {
-		podName := podNameForReplica(ag, i)
-		fqdn := fmt.Sprintf("%s.%s", podName, headlessDomain)
-		addr := net.JoinHostPort(fqdn, hadrPort)
+		replicaInputs[i] = agReplicaInput(ag, i)
+	}
+	hadrPort := fmt.Sprintf("%d", endpointPort)
+	for _, replica := range replicaInputs {
+		podName := replica.PodName
+		addr := net.JoinHostPort(replica.EndpointFQDN, hadrPort)
 		conn, dialErr := net.DialTimeout("tcp", addr, 3*time.Second)
 		if dialErr != nil {
 			log.Info("HADR endpoint not yet reachable, requeuing", "pod", podName, "addr", addr, "err", dialErr)
@@ -823,48 +792,18 @@ func (r *SQLServerAvailabilityGroupReconciler) bootstrapAG(ctx context.Context, 
 		log.Info("HADR endpoint reachable", "pod", podName, "addr", addr)
 	}
 
-	replicaInputs := make([]sqlutil.AGReplicaInput, len(replicas))
-	for i, rep := range replicas {
-		podName := podNameForReplica(ag, i)
-		replicaInputs[i] = sqlutil.AGReplicaInput{
-			PodName:           podName,
-			EndpointFQDN:      fmt.Sprintf("%s.%s", podName, headlessDomain),
-			AvailabilityMode:  string(rep.AvailabilityMode),
-			FailoverMode:      string(rep.FailoverMode),
-			ReadableSecondary: rep.ReadableSecondary,
-		}
-	}
-	// CREATE AVAILABILITY GROUP cannot be wrapped in BEGIN...END in SQL Server.
-	// Check existence in Go and issue a plain CREATE only when the AG is absent.
-	existResult, err := exec.ExecSQL(ctx, ag.Namespace, primaryPod, containerName, saPassword,
-		sqlutil.AGExistsSQL(ag.Spec.AGName))
+	plan := planBootstrap(ag, observeReplicas(ctx, ag, exec, saPassword))
+	primaryPod, err := r.applyBootstrapPlan(ctx, ag, exec, saPassword, plan, replicaInputs, endpointPort)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("could not check AG existence: %w", err)
+		return ctrl.Result{}, err
 	}
-	agAlreadyExists := false
-	for line := range strings.SplitSeq(existResult.Stdout, "\n") {
-		line = strings.TrimSpace(line)
-		var n int
-		if _, scanErr := fmt.Sscanf(line, "%d", &n); scanErr == nil {
-			agAlreadyExists = n > 0
-			break
-		}
-	}
-
-	if !agAlreadyExists {
-		clusterType := effectiveClusterType(ag.Spec.ClusterType)
-		createSQL := sqlutil.CreateAGSQL(ag.Spec.AGName, clusterType, replicaInputs, endpointPort)
-		log.Info("Creating Availability Group", "ag", ag.Spec.AGName, "clusterType", clusterType)
-		if _, createErr := exec.ExecSQL(ctx, ag.Namespace, primaryPod, containerName, saPassword, createSQL); createErr != nil {
-			return ctrl.Result{}, fmt.Errorf("could not create AG on primary: %w", createErr)
-		}
-	} else {
-		log.Info("Availability Group already exists, skipping CREATE", "ag", ag.Spec.AGName)
+	if primaryPod == "" {
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
 	// Step 6: JOIN on each secondary and, for EXTERNAL clusters, transition from RESOLVING.
 	clusterType := effectiveClusterType(ag.Spec.ClusterType)
-	if result := r.joinSecondaries(ctx, ag, exec, saPassword, clusterType); result.RequeueAfter > 0 {
+	if result := r.joinSecondaries(ctx, ag, exec, saPassword, clusterType, primaryPod); result.RequeueAfter > 0 {
 		return result, nil
 	}
 
@@ -876,49 +815,15 @@ func (r *SQLServerAvailabilityGroupReconciler) bootstrapAG(ctx context.Context, 
 	r.joinDatabasesOnSecondaries(ctx, ag, exec, primaryPod, saPassword)
 
 	// Step 7: Wait for all secondaries to reach SECONDARY+CONNECTED before declaring
-	// bootstrap complete. If this times out the HADR transport failed to establish —
-	// typically because SQL Server's internal HADR engine attempted its first connection
-	// before the secondaries' HADR transport was fully initialised.  Recovery: drop the AG
-	// on ALL replicas so every instance starts clean. Without dropping on the secondaries,
-	// they retain stale replica-ID state from the failed AG; when the primary creates a
-	// new AG with fresh replica GUIDs, the secondaries reject the connection (ID mismatch)
-	// causing another timeout.  After the full cleanup the next reconcile will recreate
-	// the AG from scratch, and the TCP-reachability check (Step 5) will ensure the HADR
-	// endpoints are reachable before CREATE AVAILABILITY GROUP runs.
-	if !r.waitForSecondariesReady(ctx, exec, ag, primaryPod, saPassword, len(replicas)) {
-		// Circuit breaker: after maxBootstrapAttempts failed DROP-and-recreate
-		// cycles, stop dropping so operators can inspect the broken state
-		// instead of an infinite destructive loop.
-		if ag.Status.BootstrapAttempts >= maxBootstrapAttempts {
-			log.Info("Bootstrap attempt limit reached; not dropping AG again",
-				"ag", ag.Spec.AGName, "attempts", ag.Status.BootstrapAttempts)
-			r.patchBootstrapFailed(ctx, ag)
-			return ctrl.Result{}, nil
-		}
-		attempt := ag.Status.BootstrapAttempts + 1
-		log.Info("Secondaries did not converge; dropping AG for clean retry",
-			"ag", ag.Spec.AGName, "attempt", attempt)
-		r.dropAGOnAllReplicas(ctx, exec, ag, primaryPod, saPassword, len(replicas))
-		// Persist the attempt counter and surface a best-effort status condition.
-		patch := client.MergeFrom(ag.DeepCopy())
-		ag.Status.BootstrapAttempts = attempt
-		if perr := r.Status().Patch(ctx, ag, patch); perr != nil {
-			log.Info("Could not persist BootstrapAttempts", "err", perr)
-		}
-		// Exponential backoff between attempts: 15s, 30s, 60s ... capped at 10m.
-		backoff := time.Duration(15) * time.Second << (attempt - 1)
-		if backoff <= 0 || backoff > 10*time.Minute {
-			backoff = 10 * time.Minute
-		}
-		return ctrl.Result{RequeueAfter: backoff}, nil
+	// bootstrap complete.
+	switch r.pollSecondaries(ctx, ag, exec, primaryPod, saPassword) {
+	case secondariesPending:
+		return ctrl.Result{RequeueAfter: bootstrapPollInterval}, nil
+	case secondariesTimedOut:
+		return r.handleBootstrapTimeout(ctx, ag, exec, primaryPod, saPassword), nil
 	}
 
-	patch := client.MergeFrom(ag.DeepCopy())
-	ag.Status.InitializationComplete = true
-	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
-	ag.Status.PrimaryReplica = primaryPod
-	ag.Status.BootstrapAttempts = 0
-	if err := r.Status().Patch(ctx, ag, patch); err != nil {
+	if err := r.completeBootstrap(ctx, ag, primaryPod); err != nil {
 		return ctrl.Result{}, err
 	}
 	log.Info("AG bootstrap complete", "ag", ag.Spec.AGName)
@@ -956,28 +861,6 @@ const maxPrimaryDiagsFailures int32 = 3
 // surfacing a frozen instance well inside the reconcile cycle.
 const primaryDiagsTimeout = 10 * time.Second
 
-// patchBootstrapFailed surfaces a Degraded/BootstrapFailed condition on the AG
-// after the circuit breaker trips so the situation is visible via kubectl.
-func (r *SQLServerAvailabilityGroupReconciler) patchBootstrapFailed(
-	ctx context.Context,
-	ag *sqlv1alpha1.SQLServerAvailabilityGroup,
-) {
-	log := logf.FromContext(ctx)
-	patch := client.MergeFrom(ag.DeepCopy())
-	ag.Status.Phase = sqlv1alpha1.AGPhaseFailed
-	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
-		Type:               "BootstrapFailed",
-		Status:             metav1.ConditionTrue,
-		Reason:             "BootstrapAttemptLimitReached",
-		Message:            fmt.Sprintf("AG bootstrap failed %d times; manual intervention required", ag.Status.BootstrapAttempts),
-		ObservedGeneration: ag.Generation,
-		LastTransitionTime: metav1.Now(),
-	})
-	if err := r.Status().Patch(ctx, ag, patch); err != nil {
-		log.Info("Could not patch BootstrapFailed condition", "err", err)
-	}
-}
-
 // dropAGOnAllReplicas drops the named AG on every replica so each instance
 // starts with a clean slate before the next CREATE AVAILABILITY GROUP attempt.
 // Secondaries are dropped first to remove their stale replica-ID state; if they
@@ -996,8 +879,11 @@ func (r *SQLServerAvailabilityGroupReconciler) dropAGOnAllReplicas(
 	log := logf.FromContext(ctx)
 	log.Info("Dropping AG on all replicas for clean recreation", "ag", ag.Spec.AGName)
 	dropSQL := fmt.Sprintf("DROP AVAILABILITY GROUP [%s]", ag.Spec.AGName)
-	for i := 1; i < replicaCount; i++ {
+	for i := range replicaCount {
 		secondaryPod := podNameForReplica(ag, i)
+		if secondaryPod == primaryPod {
+			continue
+		}
 		if _, err := sqlExec.ExecSQL(ctx, ag.Namespace, secondaryPod, containerName, saPassword, dropSQL); err != nil {
 			log.Error(err, "Could not drop AG on secondary, continuing", "pod", secondaryPod)
 		}
@@ -1005,101 +891,6 @@ func (r *SQLServerAvailabilityGroupReconciler) dropAGOnAllReplicas(
 	if _, err := sqlExec.ExecSQL(ctx, ag.Namespace, primaryPod, containerName, saPassword, dropSQL); err != nil {
 		log.Error(err, "Could not drop AG on primary, will requeue anyway")
 	}
-}
-
-// waitForSecondariesReady polls the primary until all secondary replicas report
-// both role_desc = 'SECONDARY' AND connected_state_desc = 'CONNECTED', waiting
-// up to 10 minutes (60 × 10 s). The sleep between each attempt is
-// context-aware: if the context is cancelled (operator restart, CR deletion,
-// etc.) the function returns false immediately rather than blocking.
-//
-// Both conditions are required because:
-//   - role_desc = 'SECONDARY' is set by the protocol JOIN message and can be
-//     true even when the HADR TCP transport is DISCONNECTED (e.g. the primary's
-//     first connection attempt failed due to a DNS lookup race right after
-//     CREATE AVAILABILITY GROUP).
-//   - connected_state_desc = 'CONNECTED' confirms the HADR transport session is
-//     actively established, so reads/replication are actually flowing.
-//
-// Consecutive-success requirement:
-//   - CLUSTER_TYPE = NONE: 3 consecutive polls (30 s). Guards against transient
-//     "blips" where DNS or certificates drop the session briefly after CREATE AG
-//     (observed on Docker Desktop ARM64).
-//   - CLUSTER_TYPE = EXTERNAL: 1 poll. With EXTERNAL the HADR handshake goes
-//     through a more complex quorum negotiation phase, so the connection oscillates
-//     briefly between polls even though transport is established (evidenced by
-//     seeding proceeding in the SQL Server log). Once all secondaries are observed
-//     CONNECTED the operator's continuous reconciliation loop takes over health
-//     monitoring, making the 30-second stability window unnecessary.
-func (r *SQLServerAvailabilityGroupReconciler) waitForSecondariesReady(
-	ctx context.Context,
-	sqlExec *sqlutil.Executor,
-	ag *sqlv1alpha1.SQLServerAvailabilityGroup,
-	primaryPod, saPassword string,
-	replicaCount int,
-) bool {
-	log := logf.FromContext(ctx)
-	wantSecondaries := replicaCount - 1
-	const maxAttempts = 60 // 60 × 10 s = 10 min total
-	// With EXTERNAL the operator acts as the cluster manager; one confirmed
-	// CONNECTED observation is sufficient — health monitoring continues after bootstrap.
-	requiredConsecutive := 3
-	if effectiveClusterType(ag.Spec.ClusterType) != "NONE" {
-		requiredConsecutive = 1
-	}
-	consecutiveOK := 0
-	log.Info("Waiting for secondaries to reach SECONDARY+CONNECTED state",
-		"ag", ag.Spec.AGName, "expected", wantSecondaries, "requiredConsecutive", requiredConsecutive)
-	for attempt := range maxAttempts {
-		result, qErr := sqlExec.ExecSQL(ctx, ag.Namespace, primaryPod, containerName, saPassword,
-			sqlutil.SecondaryCountSQL(ag.Spec.AGName))
-		if qErr != nil {
-			consecutiveOK = 0
-			log.Info("Could not query secondary state, will retry", "attempt", attempt, "err", qErr)
-			select {
-			case <-ctx.Done():
-				log.Info("Context cancelled while waiting for secondaries", "ag", ag.Spec.AGName)
-				return false
-			case <-time.After(10 * time.Second):
-			}
-			continue
-		}
-		var secondaryCount int
-		for line := range strings.SplitSeq(result.Stdout, "\n") {
-			line = strings.TrimSpace(line)
-			if _, scanErr := fmt.Sscanf(line, "%d", &secondaryCount); scanErr == nil {
-				break
-			}
-		}
-		if secondaryCount >= wantSecondaries {
-			consecutiveOK++
-			log.Info("Secondaries in SECONDARY+CONNECTED state",
-				"ag", ag.Spec.AGName, "count", secondaryCount,
-				"consecutiveOK", consecutiveOK, "required", requiredConsecutive)
-			if consecutiveOK >= requiredConsecutive {
-				log.Info("Secondaries stable, bootstrap complete",
-					"ag", ag.Spec.AGName, "stablePolls", consecutiveOK)
-				return true
-			}
-		} else {
-			if consecutiveOK > 0 {
-				log.Info("Secondaries dropped below required count, resetting consecutive counter",
-					"ag", ag.Spec.AGName, "count", secondaryCount, "expected", wantSecondaries)
-			} else {
-				log.Info("Secondaries not yet ready, retrying",
-					"ag", ag.Spec.AGName, "count", secondaryCount, "expected", wantSecondaries, "attempt", attempt)
-			}
-			consecutiveOK = 0
-		}
-		select {
-		case <-ctx.Done():
-			log.Info("Context cancelled while waiting for secondaries", "ag", ag.Spec.AGName)
-			return false
-		case <-time.After(10 * time.Second):
-		}
-	}
-	log.Info("Timed out waiting for secondaries to reach SECONDARY+CONNECTED state", "ag", ag.Spec.AGName)
-	return false
 }
 
 // certNameForPod returns the SQL certificate name for a given pod name.
@@ -1202,10 +993,10 @@ func (r *SQLServerAvailabilityGroupReconciler) getOrCreateMasterKeyPassword(
 // updateAGStatus refreshes replica roles and sync state from all pods.
 // LastSeenPrimary is only updated for the replica that is currently PRIMARY
 // to avoid creating a constant status diff that would trigger a reconcile storm.
-func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
+func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) ([]replicaObservation, error) {
 	saPassword, err := r.getSAPassword(ctx, ag)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
 
@@ -1221,21 +1012,20 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 	// Collect roles for all replicas in one pass so we can update pod labels atomically.
 	replicaRoles := make(map[string]string, len(ag.Spec.Replicas))
 	var statuses []sqlv1alpha1.AGReplicaStatus
-	foundPrimary := false
-	for i := range ag.Spec.Replicas {
-		podName := podNameForReplica(ag, i)
-		role, _ := exec.GetAGRole(ctx, ag.Namespace, podName, containerName, saPassword, ag.Spec.AGName)
-		syncState, _ := exec.GetAGSyncState(ctx, ag.Namespace, podName, containerName, saPassword, ag.Spec.AGName)
+	observations := observeReplicas(ctx, ag, exec, saPassword)
+	primary, ambiguous := resolvePrimary(observations)
+	foundPrimary := primary != ""
+	if foundPrimary {
+		setPrimary(ag, primary)
+	}
+	for _, o := range observations {
+		podName, role := o.Pod, o.Role
 		replicaRoles[podName] = role
-		if role == agRolePrimary {
-			ag.Status.PrimaryReplica = podName
-			foundPrimary = true
-		}
 
 		// Only stamp LastSeenPrimary when this pod is the active primary.
 		// Preserving the previous value avoids an always-dirty patch.
 		var lastSeenPrimary *metav1.Time
-		if role == agRolePrimary {
+		if podName == primary {
 			now := metav1.Now()
 			lastSeenPrimary = &now
 		} else if prev, ok := existing[podName]; ok {
@@ -1245,7 +1035,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 		statuses = append(statuses, sqlv1alpha1.AGReplicaStatus{
 			Name:                 podName,
 			Role:                 role,
-			SynchronizationState: syncState,
+			SynchronizationState: o.Health,
 			Connected:            role != "",
 			LastSeenPrimary:      lastSeenPrimary,
 		})
@@ -1259,7 +1049,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 	// the new primary.
 	// Recover by identifying the unreachable pod as the inferred primary so that
 	// reconcileFailover can correctly detect the pod failure and start the timer.
-	if !foundPrimary && replicaRoles[ag.Status.PrimaryReplica] == agRoleSecondary {
+	if !foundPrimary && !ambiguous && replicaRoles[ag.Status.PrimaryReplica] == agRoleSecondary {
 		log := logf.FromContext(ctx)
 		unreachableCount := 0
 		for i := range ag.Spec.Replicas {
@@ -1275,7 +1065,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 			if replicaRoles[podName] == "" { // GetAGRole failed → pod unreachable
 				log.Info("Correcting stale primary: recorded primary is SECONDARY, guessed primary from first unreachable pod",
 					"ag", ag.Spec.AGName, "stale", ag.Status.PrimaryReplica, "guessed", podName, "unreachableCount", unreachableCount)
-				ag.Status.PrimaryReplica = podName
+				setPrimary(ag, podName)
 				break
 			}
 		}
@@ -1283,7 +1073,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 
 	// Update pod labels so the listener and read-only Services route correctly.
 	// This is best-effort: a labelling failure should not prevent status from being saved.
-	if labelErr := r.reconcilePodLabels(ctx, ag, replicaRoles); labelErr != nil {
+	if labelErr := r.reconcilePodLabels(ctx, ag); labelErr != nil {
 		logf.FromContext(ctx).Error(labelErr, "Could not reconcile pod AG role labels")
 	}
 
@@ -1302,7 +1092,7 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 		// Count healthy replicas to determine overall availability.
 		healthyCount := 0
 		for _, s := range statuses {
-			if s.Connected && s.SynchronizationState == "HEALTHY" {
+			if s.Connected && s.SynchronizationState == agHealthy {
 				healthyCount++
 			}
 		}
@@ -1316,17 +1106,22 @@ func (r *SQLServerAvailabilityGroupReconciler) updateAGStatus(ctx context.Contex
 			LastTransitionTime: metav1.Now(),
 		})
 	} else {
+		reason, message := "NoPrimary", "No replica is currently serving as PRIMARY"
+		if ambiguous {
+			reason = "MultiplePrimaries"
+			message = "Several replicas report PRIMARY with the same AG sequence number; manual intervention required"
+		}
 		apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
 			Type:               sqlv1alpha1.ConditionAvailable,
 			Status:             metav1.ConditionFalse,
-			Reason:             "NoPrimary",
-			Message:            "No replica is currently serving as PRIMARY",
+			Reason:             reason,
+			Message:            message,
 			ObservedGeneration: ag.Generation,
 			LastTransitionTime: metav1.Now(),
 		})
 	}
 
-	return r.Status().Patch(ctx, ag, patch)
+	return observations, r.Status().Patch(ctx, ag, patch)
 }
 
 // buildAGStatefulSet constructs the StatefulSet for all AG replicas.
@@ -1341,6 +1136,8 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 		"app.kubernetes.io/managed-by": "sql-on-k8s-operator",
 	}
 	replicas := int32(len(ag.Spec.Replicas))
+	// Covers the preStop failover plus SQL Server's own shutdown.
+	gracePeriod := int64(120)
 	port := int32(1433)
 	endpointPort := ag.Spec.EndpointPort
 	if endpointPort == 0 {
@@ -1387,6 +1184,16 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 		},
 	}
 
+	if ag.Spec.Timezone != "" {
+		envVars = append(envVars, corev1.EnvVar{Name: "TZ", Value: ag.Spec.Timezone})
+	}
+	for _, e := range ag.Spec.AdditionalEnvVars {
+		// The webhook rejects these too, but it can be disabled.
+		if !slices.Contains(sqlv1alpha1.AGManagedEnvVars, e.Name) {
+			envVars = append(envVars, e)
+		}
+	}
+
 	// PodAntiAffinity: prefer spreading replicas across different nodes
 	antiAffinity := &corev1.Affinity{
 		PodAntiAffinity: &corev1.PodAntiAffinity{
@@ -1414,12 +1221,13 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 			Replicas:            &replicas,
 			ServiceName:         ag.Name + "-headless",
 			PodManagementPolicy: appsv1.ParallelPodManagement,
+			// The operator restarts pods itself (see reconcileRollout); Kubernetes cannot see AG synchronization.
 			UpdateStrategy: appsv1.StatefulSetUpdateStrategy{
-				Type: appsv1.RollingUpdateStatefulSetStrategyType,
+				Type: appsv1.OnDeleteStatefulSetStrategyType,
 			},
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: map[string]string{configHashAnnotation: configHash(agMSSQLConf(ag))}},
 				Spec: corev1.PodSpec{
 					// fsGroup 10001 is the mssql group; required so the SQL Server
 					// process can read/write data files on the mounted PVC volume.
@@ -1427,6 +1235,8 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 					SecurityContext: &corev1.PodSecurityContext{
 						FSGroup: func() *int64 { g := int64(10001); return &g }(),
 					},
+					TerminationGracePeriodSeconds: &gracePeriod,
+
 					Affinity:     antiAffinity,
 					NodeSelector: ag.Spec.NodeSelector,
 					Tolerations:  ag.Spec.Tolerations,
@@ -1507,6 +1317,88 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 	}
 }
 
+// podIsStopping also covers a missing pod; recovery against either only disrupts the primary.
+func (r *SQLServerAvailabilityGroupReconciler) podIsStopping(ctx context.Context, namespace, name string) bool {
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, pod); err != nil {
+		return errors.IsNotFound(err)
+	}
+	return !pod.DeletionTimestamp.IsZero()
+}
+
+// setPrimary records the primary and forgets the failed health checks of the previous one.
+func setPrimary(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) {
+	if ag.Status.PrimaryReplica != podName {
+		ag.Status.PrimaryDiagsFailures = 0
+	}
+	ag.Status.PrimaryReplica = podName
+}
+
+// primaryDownPoll is how often a failed primary is checked for having restarted.
+const primaryDownPoll = 2 * time.Second
+
+var errPrimaryUnreachable = fmt.Errorf("the primary did not answer")
+
+// primaryStoppedAnswering decides whether a primary that is K8s-Ready but does not answer counts as failed:
+// at once if the secondaries lost it too, otherwise after several attempts.
+func (r *SQLServerAvailabilityGroupReconciler) primaryStoppedAnswering(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation,
+) bool {
+	failures, unhealthy := evaluatePrimaryDiagsResult(ag.Status.PrimaryDiagsFailures, sqlutil.ServerDiagnostics{}, errPrimaryUnreachable, "")
+	r.recordPrimaryDiagsFailures(ctx, ag, failures)
+	lost := primaryLost(observations, ag.Status.PrimaryReplica)
+	logf.FromContext(ctx).Info("Primary is K8s-Ready but does not answer",
+		"pod", ag.Status.PrimaryReplica, "consecutiveFailures", failures, "secondariesDisconnected", lost)
+	return unhealthy || lost
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) recordPrimaryDiagsFailures(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, count int32,
+) {
+	if count == ag.Status.PrimaryDiagsFailures {
+		return
+	}
+	patch := client.MergeFrom(ag.DeepCopy())
+	ag.Status.PrimaryDiagsFailures = count
+	if err := r.Status().Patch(ctx, ag, patch); err != nil {
+		logf.FromContext(ctx).Info("Could not persist PrimaryDiagsFailures counter", "err", err)
+	}
+}
+
+// startupGrace covers the readiness probe's initial delay and a few attempts.
+const startupGrace = 90 * time.Second
+
+// startingUp reports whether SQL Server started recently and the pod has not been Ready since.
+func startingUp(pod *corev1.Pod, now time.Time) bool {
+	var started time.Time
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.Name == containerName && c.State.Running != nil {
+			started = c.State.Running.StartedAt.Time
+		}
+	}
+	if started.IsZero() || !pod.DeletionTimestamp.IsZero() || now.Sub(started) >= startupGrace {
+		return false
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status != corev1.ConditionTrue && !c.LastTransitionTime.After(started)
+		}
+	}
+	return false
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) servesAsPrimary(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string,
+) bool {
+	saPassword, err := r.getSAPassword(ctx, ag)
+	if err != nil {
+		return false
+	}
+	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
+	role, err := exec.GetAGRole(ctx, ag.Namespace, podName, containerName, saPassword, ag.Spec.AGName)
+	return err == nil && role == agRolePrimary
+}
+
 // isPodReady returns true if the pod has a Ready condition with status True.
 func isPodReady(pod *corev1.Pod) bool {
 	if pod == nil {
@@ -1565,7 +1457,7 @@ func (r *SQLServerAvailabilityGroupReconciler) selectFailoverTarget(ctx context.
 		if podName == ag.Status.PrimaryReplica {
 			continue
 		}
-		if rep.AvailabilityMode != sqlv1alpha1.SynchronousCommit {
+		if effectiveReplica(ag, i).AvailabilityMode != sqlv1alpha1.SynchronousCommit {
 			continue // never auto-failover to asynchronous replicas
 		}
 		if rep.FailoverMode != sqlv1alpha1.FailoverModeAutomatic {
@@ -1587,7 +1479,7 @@ func (r *SQLServerAvailabilityGroupReconciler) selectFailoverTarget(ctx context.
 		}
 
 		log.Info("Candidate synchronous replica sync health", "pod", podName, "health", health)
-		if health == "HEALTHY" {
+		if health == agHealthy {
 			// All databases SYNCHRONIZED — ideal target, no data loss.
 			return podName, nil
 		}
@@ -1625,10 +1517,16 @@ func (r *SQLServerAvailabilityGroupReconciler) selectFailoverTarget(ctx context.
 // When SET(ROLE=SECONDARY) fails with Msg 41104 ("previous error"), the operator
 // issues ALTER AG OFFLINE + bilateral endpoint restart (on both the stuck replica
 // and the current primary) to clear stale transport state and force reconnection.
-func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) (hadAny bool, err error) {
+func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation,
+) (hadAny bool, err error) {
 	log := logf.FromContext(ctx)
 	if !ag.Status.InitializationComplete || ag.Status.PrimaryReplica == "" {
 		return false, nil
+	}
+	// Its preStop hook may be promoting a secondary right now.
+	if r.podIsStopping(ctx, ag.Namespace, ag.Status.PrimaryReplica) {
+		return true, nil
 	}
 	saPassword, err := r.getSAPassword(ctx, ag)
 	if err != nil {
@@ -1661,22 +1559,16 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(ctx co
 		return false, nil
 	}
 
-	agPrefix := ag.Name + "-"
-	for line := range strings.SplitSeq(result.Stdout, "\n") {
-		replicaName := strings.TrimSpace(line)
-		if replicaName == "" || !strings.HasPrefix(replicaName, agPrefix) {
-			continue
-		}
-		podName := replicaName
-
-		// Guard: never re-seat the primary — same rationale as in
-		// reconcileNotSynchronizingReplicas.
+	for _, podName := range resolvingPods(ag, result.Stdout, observations) {
 		if podName == ag.Status.PrimaryReplica {
 			log.Info("Skipping re-seat: pod is the current primary", "pod", podName)
 			continue
 		}
 
 		hadAny = true
+		if r.podIsStopping(ctx, ag.Namespace, podName) {
+			continue
+		}
 
 		log.Info("Detected RESOLVING secondary; transitioning to SECONDARY", "pod", podName)
 
@@ -1695,6 +1587,25 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(ctx co
 	return hadAny, nil
 }
 
+// resolvingPods merges what the primary reports with what each replica says about itself: the primary
+// keeps showing a replica that was taken offline as a connected SECONDARY.
+func resolvingPods(
+	ag *sqlv1alpha1.SQLServerAvailabilityGroup, primaryView string, observations []replicaObservation,
+) []string {
+	var pods []string
+	for line := range strings.SplitSeq(primaryView, "\n") {
+		if name := strings.TrimSpace(line); strings.HasPrefix(name, ag.Name+"-") {
+			pods = append(pods, name)
+		}
+	}
+	for _, o := range observations {
+		if o.Role == agRoleResolving && !slices.Contains(pods, o.Pod) {
+			pods = append(pods, o.Pod)
+		}
+	}
+	return pods
+}
+
 // reconcileNotSynchronizingReplicas detects SECONDARY replicas whose databases are stuck
 // in NOT SYNCHRONIZING state (CLUSTER_TYPE = EXTERNAL) and re-seats them by issuing
 // ALTER AVAILABILITY GROUP SET (ROLE = SECONDARY).
@@ -1705,12 +1616,16 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileResolvingReplicas(ctx co
 // When re-seats succeed but the replica remains NOT SYNCHRONIZING, the operator escalates:
 // - At 15s: restart the secondary's HADR endpoint (clears collateral damage).
 // - At 30s: escalate to bilateral restart (secondary + primary endpoints).
+// A replica that is CONNECTED is given much longer, see reseatCooldown.
 // This handles both direct connectivity failures and bystander damage from primary
 // endpoint restarts triggered by recovery of other replicas.
 func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) (hadAny bool, err error) {
 	log := logf.FromContext(ctx)
 	if !ag.Status.InitializationComplete || ag.Status.PrimaryReplica == "" {
 		return false, nil
+	}
+	if r.podIsStopping(ctx, ag.Namespace, ag.Status.PrimaryReplica) {
+		return true, nil
 	}
 	saPassword, err := r.getSAPassword(ctx, ag)
 	if err != nil {
@@ -1729,38 +1644,13 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 		return false, nil
 	}
 
-	notSyncPods := r.queryNotSynchronizingPods(ctx, ag, exec, saPassword)
+	notSyncPods, connected := r.queryNotSynchronizingPods(ctx, ag, exec, saPassword)
+	if r.clearRecoveredReplicas(ag, notSyncPods) {
+		r.clearReplicaRecoveryFailed(ctx, ag)
+	}
 	if len(notSyncPods) == 0 {
 		return false, nil
 	}
-
-	// Clean up stale /notSyncStuck and /bilateralAttempts tracking keys for
-	// pods that recovered. A pod is considered recovered when it no longer
-	// appears in notSyncPods this cycle.
-	notSyncSet := make(map[string]struct{}, len(notSyncPods))
-	for _, p := range notSyncPods {
-		notSyncSet[p] = struct{}{}
-	}
-	prefix := ag.Namespace + "/" + ag.Name + "/"
-	r.reseatFirstFailureTime.Range(func(key, _ any) bool {
-		s, ok := key.(string)
-		if !ok || !strings.HasPrefix(s, prefix) {
-			return true
-		}
-		var pod string
-		switch {
-		case strings.HasSuffix(s, "/notSyncStuck"):
-			pod = strings.TrimSuffix(strings.TrimPrefix(s, prefix), "/notSyncStuck")
-		case strings.HasSuffix(s, "/bilateralAttempts"):
-			pod = strings.TrimSuffix(strings.TrimPrefix(s, prefix), "/bilateralAttempts")
-		default:
-			return true
-		}
-		if _, still := notSyncSet[pod]; !still {
-			r.reseatFirstFailureTime.Delete(key)
-		}
-		return true
-	})
 
 	for _, podName := range notSyncPods {
 		// Guard: never re-seat the primary. After a planned failover the
@@ -1774,9 +1664,24 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			continue
 		}
 
+		hadAny = true
+		if r.podIsStopping(ctx, ag.Namespace, podName) {
+			continue
+		}
+
+		if resumed, resumeErr := exec.ResumeAfterRestart(ctx, ag.Namespace, podName, containerName, saPassword); resumeErr != nil {
+			log.Info("Could not resume databases after a restart", "pod", podName, "err", resumeErr)
+		} else if resumed > 0 {
+			log.Info("Resumed databases that a restart had left suspended", "pod", podName, "databases", resumed)
+			continue
+		}
+
+		if r.seedInterrupted(ctx, ag, exec, saPassword, podName) {
+			continue
+		}
+
 		// Only skip a re-seat when SQL Server reports an active automatic
-		// seeding operation for this secondary (internal_state_desc IN
-		// INITIALIZING / WAITING_FOR_DATA / RUNNING in sys.dm_hadr_automatic_seeding).
+		// seeding operation for this secondary in sys.dm_hadr_automatic_seeding.
 		// SET (ROLE = SECONDARY) during an active seed cancels the VDI restore
 		// (reason 215). Transient non-ONLINE states on the secondary (RESTORING
 		// on SQL startup, brief RECOVERY_PENDING after a pod recreate) are NOT
@@ -1788,7 +1693,14 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			continue
 		}
 
-		hadAny = true
+		if connected[podName] && r.isReverting(ctx, ag, exec, saPassword, podName) {
+			continue
+		}
+
+		if connected[podName] && !r.reseatDue(ag, podName, time.Now()) {
+			continue
+		}
+
 		dbStates := r.secondaryDatabaseStates(ctx, ag, exec, saPassword, podName)
 		log.Info("Detected NOT SYNCHRONIZING secondary; re-seating with SET(ROLE=SECONDARY)",
 			"pod", podName, "databases", dbStates)
@@ -1802,6 +1714,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			}
 		} else {
 			r.clear41104Tracking(ag, podName)
+			r.reseatFirstFailureTime.Store(lastReseatKey(ag, podName), time.Now())
 			log.Info("Re-seated NOT SYNCHRONIZING replica", "pod", podName)
 
 			// Track how long this pod has been persistently NOT SYNCHRONIZING
@@ -1814,7 +1727,13 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 			firstRaw, _ := r.reseatFirstFailureTime.LoadOrStore(stuckKey, now)
 			firstTime := firstRaw.(time.Time)
 			stuckDur := now.Sub(firstTime)
-			if stuckDur >= 30*time.Second {
+			restartAfter, bilateralAfter := 15*time.Second, 30*time.Second
+			if connected[podName] {
+				restartAfter, bilateralAfter = 2*reseatCooldown, 3*reseatCooldown
+			} else if hasHealthyPeer(ag, podName) {
+				bilateralAfter = reseatCooldown
+			}
+			if stuckDur >= bilateralAfter {
 				// Secondary-only restart already tried; bilateral restart is
 				// guarded by a bounded retry counter with exponential backoff so
 				// a single persistently-stuck secondary cannot hold the fleet in
@@ -1839,20 +1758,122 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 					}
 				}
 				r.recordBilateralRestart(ag, podName)
-				// Reset timer — next cycle: secondary at 15s, bilateral at 30s
+				// Reset timer — next cycle starts again with the secondary-only restart
 				r.reseatFirstFailureTime.Store(stuckKey, now)
-			} else if stuckDur >= 15*time.Second {
+			} else if stuckDur >= restartAfter {
 				log.Info("Secondary persistently NOT SYNCHRONIZING despite successful re-seats; restarting HADR endpoint",
 					"pod", podName, "stuckFor", stuckDur.Round(time.Second))
 				if _, epErr := exec.ExecSQL(ctx, ag.Namespace, podName, containerName, saPassword,
 					sqlutil.RestartHADREndpointSQL()); epErr != nil {
 					log.Error(epErr, "Could not restart HADR endpoint on stuck secondary", "pod", podName)
 				}
-				// Don't reset timer — allow escalation to bilateral at 30s
+				// Don't reset timer — allow escalation to bilateral
 			}
 		}
 	}
 	return hadAny, nil
+}
+
+const (
+	// seedInterruptedAfter leaves time for a finished seed to be joined to the AG.
+	seedInterruptedAfter = time.Minute
+	maxSeedRestarts      = 3
+)
+
+func seedInterruptedKey(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) string {
+	return ag.Namespace + "/" + ag.Name + "/" + podName + "/seedInterrupted"
+}
+
+func seedRestartsKey(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) string {
+	return ag.Namespace + "/" + ag.Name + "/" + podName + "/seedRestarts"
+}
+
+// copyCameFromSeed reports whether a seed started shortly before the copy appeared. Any other copy, such as
+// a backup the user restored to join it by hand, must not be dropped.
+func copyCameFromSeed(copyAge time.Duration, seedAges []time.Duration) bool {
+	return slices.ContainsFunc(seedAges, func(seedAge time.Duration) bool {
+		lead := seedAge - copyAge
+		return lead >= -5*time.Second && lead <= time.Minute
+	})
+}
+
+// seedInterrupted handles a partial copy that no seed is writing to and reports whether there is one.
+// The primary may still show that seed as running, but SQL Server never continues it.
+func (r *SQLServerAvailabilityGroupReconciler) seedInterrupted(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword, podName string,
+) bool {
+	log := logf.FromContext(ctx)
+	database, copyAge, err := exec.GetInterruptedSeed(ctx, ag.Namespace, podName, containerName, saPassword)
+	if err != nil {
+		return false
+	}
+	key := seedInterruptedKey(ag, podName)
+	if database == "" {
+		r.reseatFirstFailureTime.Delete(key)
+		return false
+	}
+	raw, _ := r.reseatFirstFailureTime.LoadOrStore(key, time.Now())
+	if first, ok := raw.(time.Time); !ok || time.Since(first) < seedInterruptedAfter {
+		return true
+	}
+
+	raw, _ = r.reseatFirstFailureTime.Load(seedRestartsKey(ag, podName))
+	restarts, _ := raw.(int)
+	seedAges, err := exec.GetSeedAges(ctx, ag.Namespace, ag.Status.PrimaryReplica, containerName, saPassword, podName, database)
+	if err != nil {
+		log.Info("Could not read the seeding history of the primary; will retry", "pod", podName, "err", err)
+		return true
+	}
+	if restarts < maxSeedRestarts && copyCameFromSeed(copyAge, seedAges) {
+		r.reseatFirstFailureTime.Store(seedRestartsKey(ag, podName), restarts+1)
+		r.reseatFirstFailureTime.Delete(key)
+		if err := restartSeed(ctx, ag, exec, saPassword, podName, database); err != nil {
+			log.Error(err, "Could not restart an interrupted seed", "pod", podName, "database", database)
+		} else {
+			log.Info("Dropped an incomplete copy and restarted seeding", "pod", podName, "database", database, "attempt", restarts+1)
+		}
+		return true
+	}
+
+	reason := "the operator cannot tell where the incomplete copy came from"
+	if restarts >= maxSeedRestarts {
+		reason = fmt.Sprintf("seeding failed again after %d restarts", restarts)
+	}
+	log.Info("Seeding was interrupted; manual intervention required", "pod", podName, "database", database, "reason", reason)
+	r.patchReplicaRecoveryFailed(ctx, ag, "SeedingInterrupted", fmt.Sprintf(
+		"Seeding of database %s to %s was interrupted and %s; drop the incomplete copy on that replica and restart seeding, see README",
+		database, podName, reason))
+	return true
+}
+
+func restartSeed(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword, podName, database string,
+) error {
+	if _, err := exec.ExecSQL(ctx, ag.Namespace, podName, containerName, saPassword, sqlutil.DropInterruptedSeedSQL(database)); err != nil {
+		return fmt.Errorf("could not drop the incomplete copy: %w", err)
+	}
+	for _, mode := range []string{"MANUAL", "AUTOMATIC"} {
+		query := sqlutil.SetSeedingModeSQL(ag.Spec.AGName, podName, mode)
+		if _, err := exec.ExecSQL(ctx, ag.Namespace, ag.Status.PrimaryReplica, containerName, saPassword, query); err != nil {
+			return fmt.Errorf("could not set seeding mode %s: %w", mode, err)
+		}
+	}
+	return nil
+}
+
+// isReverting reports whether the pod is undoing log the new primary never received. Dropping its
+// connection restarts the undo from the beginning, so the time it takes does not count as being stuck.
+func (r *SQLServerAvailabilityGroupReconciler) isReverting(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword, podName string,
+) bool {
+	remainingKB, reverting, err := exec.GetRevertProgress(ctx, ag.Namespace, podName, containerName, saPassword)
+	if err != nil || !reverting {
+		return false
+	}
+	r.reseatFirstFailureTime.Delete(ag.Namespace + "/" + ag.Name + "/" + podName + "/notSyncStuck")
+	logf.FromContext(ctx).Info("Secondary is reverting to the new primary's state; leaving it alone",
+		"pod", podName, "remainingKB", remainingKB)
+	return true
 }
 
 // handle41104 manages Msg 41104 failures ("The Availability Group resource manager
@@ -1860,9 +1881,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileNotSynchronizingReplicas
 //
 // Recovery strategy depends on the pod's local AG role:
 //
-//  1. LOCAL ROLE = PRIMARY (split-brain after planned failover):
-//     Issue ALTER AVAILABILITY GROUP … OFFLINE to reset the AG resource state
-//     from PRIMARY → RESOLVING. On the next reconcile SET(ROLE=SECONDARY) succeeds.
+//  1. LOCAL ROLE = PRIMARY:
+//     Leave it alone. It may have been promoted a moment ago; fenceStalePrimaries
+//     compares sequence numbers and takes it offline if it really is stale.
 //
 //  2. LOCAL ROLE = RESOLVING (unplanned failover — pod killed and restarted):
 //     The AG resource manager has stale primary metadata and a latched connection
@@ -1889,18 +1910,9 @@ func (r *SQLServerAvailabilityGroupReconciler) handle41104(
 	firstTime := firstRaw.(time.Time)
 	stuckDuration := now.Sub(firstTime)
 
-	// Check local role: after a planned failover the old primary may still report
-	// PRIMARY locally even though the actual primary has changed.  Running OFFLINE
-	// resets the AG resource from PRIMARY → RESOLVING, allowing a subsequent
-	// SET(ROLE=SECONDARY) to succeed.
 	localRole, roleErr := exec.GetAGRole(ctx, ag.Namespace, podName, containerName, saPassword, ag.Spec.AGName)
 	if roleErr == nil && localRole == agRolePrimary {
-		log.Info("Msg 41104; pod still reports PRIMARY locally — issuing ALTER AG OFFLINE to reset state",
-			"pod", podName, "stuckFor", stuckDuration.Round(time.Second))
-		if _, offErr := exec.ExecSQL(ctx, ag.Namespace, podName, containerName, saPassword,
-			sqlutil.SetAGOfflineSQL(ag.Spec.AGName)); offErr != nil {
-			log.Error(offErr, "Could not take AG OFFLINE on stuck primary", "pod", podName)
-		}
+		log.Info("Msg 41104; pod reports PRIMARY, checking the topology again", "pod", podName)
 		return
 	}
 
@@ -1933,7 +1945,9 @@ func (r *SQLServerAvailabilityGroupReconciler) handle41104(
 		// Restart endpoint on the PRIMARY too — the transport timeout is bilateral;
 		// the primary also caches stale connection state for the returning replica
 		// and won't attempt a fresh connection until its own endpoint is cycled.
-		if ag.Status.PrimaryReplica != "" && ag.Status.PrimaryReplica != podName {
+		// That pauses writes, so it waits while another secondary keeps the AG working.
+		if ag.Status.PrimaryReplica != "" && ag.Status.PrimaryReplica != podName &&
+			(!hasHealthyPeer(ag, podName) || stuckDuration >= reseatCooldown) {
 			log.Info("Restarting HADR endpoint on primary to clear bilateral transport state",
 				"primary", ag.Status.PrimaryReplica)
 			if _, epErr := exec.ExecSQL(ctx, ag.Namespace, ag.Status.PrimaryReplica, containerName, saPassword,
@@ -1955,6 +1969,160 @@ func (r *SQLServerAvailabilityGroupReconciler) clear41104Tracking(
 	cooldownKey := ag.Namespace + "/" + ag.Name + "/" + podName
 	r.reseatFirstFailureTime.Delete(cooldownKey)
 	r.reseatFirstFailureTime.Delete(cooldownKey + "/offlineRestart")
+}
+
+// clearRecoveredReplicas drops recovery state for HEALTHY replicas and reports whether all are HEALTHY.
+// Absence from notSyncPods alone is not recovery: a disconnected replica also drops out of that list.
+func (r *SQLServerAvailabilityGroupReconciler) clearRecoveredReplicas(
+	ag *sqlv1alpha1.SQLServerAvailabilityGroup, notSyncPods []string,
+) (allHealthy bool) {
+	allHealthy = len(ag.Status.ReplicaStatuses) > 0
+	for _, s := range ag.Status.ReplicaStatuses {
+		if s.SynchronizationState != agHealthy || slices.Contains(notSyncPods, s.Name) {
+			allHealthy = false
+			continue
+		}
+		r.clear41104Tracking(ag, s.Name)
+		r.reseatFirstFailureTime.Delete(ag.Namespace + "/" + ag.Name + "/" + s.Name + "/notSyncStuck")
+		r.reseatFirstFailureTime.Delete(bilateralAttemptsKey(ag, s.Name))
+		r.reseatFirstFailureTime.Delete(lastReseatKey(ag, s.Name))
+		r.reseatFirstFailureTime.Delete(seedInterruptedKey(ag, s.Name))
+		r.reseatFirstFailureTime.Delete(seedRestartsKey(ag, s.Name))
+	}
+	return allHealthy
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) clearReplicaRecoveryFailed(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup,
+) {
+	if !apimeta.IsStatusConditionTrue(ag.Status.Conditions, "ReplicaRecoveryFailed") {
+		return
+	}
+	patch := client.MergeFrom(ag.DeepCopy())
+	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+		Type:               "ReplicaRecoveryFailed",
+		Status:             metav1.ConditionFalse,
+		Reason:             "ReplicasHealthy",
+		ObservedGeneration: ag.Generation,
+	})
+	if err := r.Status().Patch(ctx, ag, patch); err != nil {
+		logf.FromContext(ctx).Info("Could not clear ReplicaRecoveryFailed condition", "err", err)
+	}
+}
+
+// reseatCooldown exceeds the 60-75s SQL Server needs to resynchronize; each re-seat starts that over.
+const reseatCooldown = 90 * time.Second
+
+// hasHealthyPeer reports whether another secondary is healthy. Restarting the primary's endpoint would
+// disconnect that one too and pause writes.
+func hasHealthyPeer(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) bool {
+	return slices.ContainsFunc(ag.Status.ReplicaStatuses, func(s sqlv1alpha1.AGReplicaStatus) bool {
+		return s.Name != podName && s.Role == agRoleSecondary && s.SynchronizationState == agHealthy
+	})
+}
+
+const (
+	// reattachTimeout limits how long a failover waits for the first secondary to follow the new primary.
+	reattachTimeout = 40 * time.Second
+	// reconnectAfter exceeds the few seconds a healthy connection needs, but not SQL Server's 10 s connection timeout.
+	reconnectAfter = 8 * time.Second
+	// reattachPoll keeps a frozen former primary from slowing down the others.
+	reattachPoll = 2 * time.Second
+)
+
+// followsPrimary reports whether a secondary is synchronized with the current primary.
+func followsPrimary(o replicaObservation) bool {
+	return o.Reachable && o.Role == agRoleSecondary && o.Connected && (o.Health == agHealthy || o.Databases == 0)
+}
+
+// reattachSecondaries makes the secondaries follow a newly promoted primary, which can hold commits until one
+// is synchronized. SQL Server ignores the command until the replica has connected to the new primary, so it is
+// repeated, with growing gaps because each one starts the synchronization over.
+func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword string,
+) {
+	log := logf.FromContext(ctx)
+	ctx, cancel := context.WithTimeout(ctx, reattachTimeout)
+	defer cancel()
+	start := time.Now()
+	firstTry := map[string]time.Time{}
+	next := map[string]time.Time{}
+	gap := map[string]time.Duration{}
+	asked := map[string]bool{}
+	for ctx.Err() == nil {
+		pollCtx, stop := context.WithTimeout(ctx, reattachPoll)
+		observations := observeReplicas(pollCtx, ag, exec, saPassword)
+		stop()
+		var disconnected []string
+		for i, o := range observations {
+			if o.Pod == ag.Status.PrimaryReplica || !o.Reachable {
+				continue
+			}
+			// Until it was asked once, a secondary may still report its state with the old primary.
+			if asked[o.Pod] && followsPrimary(o) && effectiveReplica(ag, i).AvailabilityMode == sqlv1alpha1.SynchronousCommit {
+				log.Info("A secondary follows the new primary", "pod", o.Pod, "after", time.Since(start).Round(100*time.Millisecond).String())
+				return
+			}
+			if tried, ok := firstTry[o.Pod]; ok && !o.Connected && time.Since(tried) >= reconnectAfter {
+				disconnected = append(disconnected, o.Pod)
+			}
+		}
+		if len(disconnected) > 0 {
+			log.Info("No secondary follows the new primary; restarting the endpoints", "primary", ag.Status.PrimaryReplica, "disconnected", disconnected)
+			restartEndpoints(ctx, ag, exec, saPassword, append(disconnected, ag.Status.PrimaryReplica))
+			clear(firstTry)
+			clear(next)
+			clear(gap)
+		}
+		for _, o := range observations {
+			if o.Pod == ag.Status.PrimaryReplica || !o.Reachable || time.Now().Before(next[o.Pod]) || (asked[o.Pod] && followsPrimary(o)) ||
+				r.isReverting(ctx, ag, exec, saPassword, o.Pod) || len(r.activeAutomaticSeeding(ctx, ag, exec, saPassword, o.Pod)) > 0 {
+				continue
+			}
+			_, err := exec.ExecSQL(ctx, ag.Namespace, o.Pod, containerName, saPassword, sqlutil.SetRoleToSecondarySQL(ag.Spec.AGName))
+			log.Info("Asked a replica to follow the new primary", "pod", o.Pod, "role", o.Role, "connected", o.Connected, "accepted", err == nil)
+			if _, ok := firstTry[o.Pod]; !ok {
+				firstTry[o.Pod] = time.Now()
+			}
+			gap[o.Pod] = max(2*gap[o.Pod], 2*time.Second)
+			next[o.Pod] = time.Now().Add(gap[o.Pod])
+			if err == nil {
+				asked[o.Pod] = true
+				r.reseatFirstFailureTime.Store(lastReseatKey(ag, o.Pod), time.Now())
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	log.Info("No secondary follows the new primary yet; will retry", "primary", ag.Status.PrimaryReplica)
+}
+
+func restartEndpoints(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor, saPassword string, pods []string,
+) {
+	var wg sync.WaitGroup
+	for _, pod := range pods {
+		wg.Go(func() {
+			if _, err := exec.ExecSQL(ctx, ag.Namespace, pod, containerName, saPassword, sqlutil.RestartHADREndpointSQL()); err != nil {
+				logf.FromContext(ctx).Error(err, "Could not restart HADR endpoint", "pod", pod)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func lastReseatKey(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) string {
+	return ag.Namespace + "/" + ag.Name + "/" + podName + "/lastReseat"
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) reseatDue(
+	ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string, now time.Time,
+) bool {
+	raw, _ := r.reseatFirstFailureTime.Load(lastReseatKey(ag, podName))
+	last, reseated := raw.(time.Time)
+	return !reseated || now.Sub(last) >= reseatCooldown
 }
 
 // bilateralAttemptsKey is the sync.Map key used for tracking bilateral HADR
@@ -1996,7 +2164,9 @@ func (r *SQLServerAvailabilityGroupReconciler) shouldAttemptBilateralRestart(
 		// Surface the exhaustion once per operator lifetime via the AG status
 		// so operators can see it in `kubectl describe`. Re-patching on every
 		// reconcile is cheap because the condition type/status are stable.
-		r.patchReplicaRecoveryFailed(ctx, ag, podName, state.count)
+		r.patchReplicaRecoveryFailed(ctx, ag, "BilateralRestartLimitReached", fmt.Sprintf(
+			"Replica %s remained NOT SYNCHRONIZING after %d bilateral endpoint restarts; manual intervention required",
+			podName, state.count))
 		log.Info("Bilateral restart limit reached; manual intervention required",
 			"pod", podName, "attempts", state.count)
 		return false
@@ -2032,22 +2202,21 @@ func (r *SQLServerAvailabilityGroupReconciler) recordBilateralRestart(
 }
 
 // patchReplicaRecoveryFailed sets a Degraded condition on the AG so operators
-// can see that automatic bilateral-restart recovery has been abandoned for a
+// can see that automatic recovery has been abandoned for a
 // given replica. Errors are swallowed; the status patch is a best-effort
 // signal and must not block the reconcile loop.
 func (r *SQLServerAvailabilityGroupReconciler) patchReplicaRecoveryFailed(
 	ctx context.Context,
 	ag *sqlv1alpha1.SQLServerAvailabilityGroup,
-	podName string,
-	attempts int,
+	reason, message string,
 ) {
 	log := logf.FromContext(ctx)
 	patch := client.MergeFrom(ag.DeepCopy())
 	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
 		Type:               "ReplicaRecoveryFailed",
 		Status:             metav1.ConditionTrue,
-		Reason:             "BilateralRestartLimitReached",
-		Message:            fmt.Sprintf("Replica %s remained NOT SYNCHRONIZING after %d bilateral endpoint restarts; manual intervention required", podName, attempts),
+		Reason:             reason,
+		Message:            message,
 		ObservedGeneration: ag.Generation,
 		LastTransitionTime: metav1.Now(),
 	})
@@ -2085,8 +2254,9 @@ func (r *SQLServerAvailabilityGroupReconciler) activeAutomaticSeeding(
 	var active []string
 	for line := range strings.SplitSeq(res.Stdout, "\n") {
 		s := strings.TrimSpace(line)
-		if s != "" {
-			active = append(active, s)
+		// sqlcmd prints a header and separator even when there are no rows.
+		if seed, ok := strings.CutPrefix(s, "SEED|"); ok {
+			active = append(active, seed)
 		}
 	}
 	return active
@@ -2118,29 +2288,30 @@ func (r *SQLServerAvailabilityGroupReconciler) secondaryDatabaseStates(
 }
 
 // queryNotSynchronizingPods returns the pod names of secondaries with databases
-// in NOT SYNCHRONIZING state, as seen from the primary.
+// in NOT SYNCHRONIZING state, as seen from the primary, and which of them are CONNECTED.
 func (r *SQLServerAvailabilityGroupReconciler) queryNotSynchronizingPods(
 	ctx context.Context,
 	ag *sqlv1alpha1.SQLServerAvailabilityGroup,
 	exec *sqlutil.Executor,
 	saPassword string,
-) []string {
+) (pods []string, connected map[string]bool) {
 	result, err := exec.ExecSQL(ctx, ag.Namespace, ag.Status.PrimaryReplica, containerName, saPassword,
 		sqlutil.NotSynchronizingReplicasSQL(ag.Spec.AGName))
 	if err != nil {
 		logf.FromContext(ctx).Info("Could not query NOT SYNCHRONIZING replicas from primary", "err", err)
-		return nil
+		return nil, nil
 	}
 	agPrefix := ag.Name + "-"
-	var pods []string
+	connected = map[string]bool{}
 	for line := range strings.SplitSeq(result.Stdout, "\n") {
-		replicaName := strings.TrimSpace(line)
-		if replicaName == "" || !strings.HasPrefix(replicaName, agPrefix) {
+		replicaName, state, ok := strings.Cut(strings.TrimSpace(line), "|")
+		if !ok || !strings.HasPrefix(replicaName, agPrefix) {
 			continue
 		}
 		pods = append(pods, replicaName)
+		connected[replicaName] = state == "CONNECTED"
 	}
-	return pods
+	return pods, connected
 }
 
 // failoverHeadlessAG handles the "headless AG" scenario: the recorded primary pod
@@ -2180,28 +2351,35 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 	// "pods are reachable and none are PRIMARY" (genuine headless AG).
 	// Without this gate, mass unreachability incorrectly looks like a headless
 	// AG and triggers an unnecessary failover the moment SQL comes back.
+	observations := observeReplicas(ctx, ag, exec, saPassword)
 	reachablePeers := 0
-	for i := range ag.Spec.Replicas {
-		candidatePod := podNameForReplica(ag, i)
-		if candidatePod == primaryPodName {
-			continue
+	for _, o := range observations {
+		if o.Pod != primaryPodName && o.Reachable {
+			reachablePeers++
 		}
-		role, roleErr := exec.GetAGRole(ctx, ag.Namespace, candidatePod, containerName, saPassword, ag.Spec.AGName)
-		if roleErr != nil {
-			continue
+	}
+	actualPrimary, ambiguous := resolvePrimary(observations)
+	if ambiguous {
+		log.Info("Several replicas report PRIMARY with the same sequence number; not failing over")
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	}
+	if actualPrimary == primaryPodName {
+		return ctrl.Result{}, nil
+	}
+	if actualPrimary != "" {
+		log.Info("Correcting stale primary record; another pod is PRIMARY",
+			"old", primaryPodName, "new", actualPrimary)
+		setPrimary(ag, actualPrimary)
+		ag.Status.PrimaryNotReadySince = nil
+		clearFailoverBlockedCondition(ag, "PrimaryRecovered")
+		if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
+			return ctrl.Result{}, fmt.Errorf("could not update primary record: %w", sErr)
 		}
-		reachablePeers++
-		if role == agRolePrimary {
-			log.Info("Correcting stale primary record; another pod is PRIMARY",
-				"old", primaryPodName, "new", candidatePod)
-			ag.Status.PrimaryReplica = candidatePod
-			ag.Status.PrimaryNotReadySince = nil
-			clearFailoverBlockedCondition(ag, "PrimaryRecovered")
-			if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
-				return ctrl.Result{}, fmt.Errorf("could not update primary record: %w", sErr)
-			}
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-		}
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	if hasHiddenPrimary(observations) {
+		log.Info("A secondary is still connected to a primary the operator cannot reach; not failing over")
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
 	if reachablePeers == 0 {
@@ -2229,12 +2407,17 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 		if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
 			log.Error(sErr, "Could not record headless AG start time")
 		}
+		// The original base has no timestamp, so diffing against it would never clear this one.
+		patch = client.MergeFrom(ag.DeepCopy())
 	}
 
-	targetPod, selErr := r.selectFailoverTarget(ctx, ag)
-	if selErr != nil || targetPod == "" {
-		log.Info("No eligible failover target for headless AG; will retry", "err", selErr)
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	targetPod := chooseHeadlessTarget(ag, observations, primaryPodName)
+	if targetPod == "" {
+		var selErr error
+		if targetPod, selErr = r.selectFailoverTarget(ctx, ag); selErr != nil || targetPod == "" {
+			log.Info("No eligible failover target for headless AG; will retry", "err", selErr)
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		}
 	}
 
 	foRes, foErr := exec.ExecSQL(ctx, ag.Namespace, targetPod, containerName, saPassword,
@@ -2250,23 +2433,38 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 	}
 
 	now := metav1.Now()
-	ag.Status.PrimaryReplica = targetPod
-	ag.Status.PrimaryNotReadySince = nil
-	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
-	clearFailoverBlockedCondition(ag, "FailoverSucceeded")
-	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+	if err := r.completeFailover(ctx, ag, exec, saPassword, patch, targetPod, metav1.Condition{
 		Type:               "Failover",
 		Status:             metav1.ConditionTrue,
 		Reason:             "HeadlessAGFailover",
 		Message:            fmt.Sprintf("Failover from headless AG: %s → %s", primaryPodName, targetPod),
 		ObservedGeneration: ag.Generation,
 		LastTransitionTime: now,
-	})
-	if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
-		return ctrl.Result{}, fmt.Errorf("could not update status after headless failover: %w", sErr)
+	}); err != nil {
+		return ctrl.Result{}, fmt.Errorf("could not update status after headless failover: %w", err)
 	}
 	log.Info("Headless AG failover succeeded", "ag", ag.Spec.AGName, "newPrimary", targetPod, "formerPrimary", primaryPodName)
-	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+}
+
+// completeFailover moves the listener to the new primary, records it, and waits until a secondary follows it.
+func (r *SQLServerAvailabilityGroupReconciler) completeFailover(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, exec *sqlutil.Executor,
+	saPassword string, patch client.Patch, newPrimary string, condition metav1.Condition,
+) error {
+	setPrimary(ag, newPrimary)
+	ag.Status.PrimaryNotReadySince = nil
+	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
+	clearFailoverBlockedCondition(ag, "FailoverSucceeded")
+	apimeta.SetStatusCondition(&ag.Status.Conditions, condition)
+	if err := r.reconcilePodLabels(ctx, ag); err != nil {
+		logf.FromContext(ctx).Error(err, "Could not point the listener at the new primary; will retry", "pod", newPrimary)
+	}
+	if err := r.Status().Patch(ctx, ag, patch); err != nil {
+		return err
+	}
+	r.reattachSecondaries(ctx, ag, exec, saPassword)
+	return nil
 }
 
 // isUnsynchronizedError returns true when a failover exec result contains SQL Server
@@ -2416,14 +2614,7 @@ func (r *SQLServerAvailabilityGroupReconciler) primaryDiagsUnhealthy(
 
 	newCount, unhealthy := evaluatePrimaryDiagsResult(ag.Status.PrimaryDiagsFailures, diag, probeErr, threshold)
 
-	// Persist the counter transition if it changed.
-	if newCount != ag.Status.PrimaryDiagsFailures {
-		patch := client.MergeFrom(ag.DeepCopy())
-		ag.Status.PrimaryDiagsFailures = newCount
-		if patchErr := r.Status().Patch(ctx, ag, patch); patchErr != nil {
-			log.Info("Could not persist PrimaryDiagsFailures counter", "err", patchErr)
-		}
-	}
+	r.recordPrimaryDiagsFailures(ctx, ag, newCount)
 
 	switch {
 	case probeErr != nil && unhealthy:
@@ -2456,10 +2647,12 @@ func (r *SQLServerAvailabilityGroupReconciler) primaryDiagsUnhealthy(
 // A nil spec value means "unmanaged" — the operator leaves whatever SQL Server has.
 // Runs only after bootstrap so seeding is never blocked, and only against a pod that
 // is actually PRIMARY (ALTER AG SET is a primary-only DDL).
-func (r *SQLServerAvailabilityGroupReconciler) reconcileRequiredSyncSecondaries(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
+func (r *SQLServerAvailabilityGroupReconciler) reconcileRequiredSyncSecondaries(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation,
+) error {
 	log := logf.FromContext(ctx)
 	want := ag.Spec.RequiredSynchronizedSecondariesToCommit
-	if want == nil || !ag.Status.InitializationComplete || ag.Status.PrimaryReplica == "" {
+	if want == nil || !ag.Status.InitializationComplete || !isReachable(observations, ag.Status.PrimaryReplica) {
 		return nil
 	}
 	saPassword, err := r.getSAPassword(ctx, ag)
@@ -2516,7 +2709,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileRequiredSyncSecondaries(
 //  4. NotReady for >= threshold      → select best synchronous target, issue FAILOVER,
 //     update status.PrimaryReplica and clear PrimaryNotReadySince.
 //     If target returns 41142 (not synchronized), log and retry next reconcile.
-func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) (ctrl.Result, error) {
+func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, latest []replicaObservation,
+) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
 	af := ag.Spec.AutomaticFailover
@@ -2534,10 +2729,17 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		return ctrl.Result{}, podGetErr
 	}
 	podReady := podGetErr == nil && isPodReady(primaryPod)
+	answers := isReachable(latest, primaryPodName)
 
 	patch := client.MergeFrom(ag.DeepCopy())
 
-	if podReady {
+	if podReady && !answers {
+		failed := r.primaryStoppedAnswering(ctx, ag, latest)
+		patch = client.MergeFrom(ag.DeepCopy())
+		if !failed {
+			return ctrl.Result{RequeueAfter: primaryDownPoll}, nil
+		}
+	} else if podReady {
 		// Supplementary SQL Server health check via sp_server_diagnostics.
 		// Catches internal failures (non-yielding schedulers, memory pressure, worker
 		// deadlocks) that don't immediately flip the pod to K8s-NotReady — matching
@@ -2573,6 +2775,17 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 	}
 
 	// Primary is NotReady (or missing).
+	if podGetErr == nil && startingUp(primaryPod, time.Now()) && r.servesAsPrimary(ctx, ag, primaryPodName) {
+		log.Info("Primary has just started and is not Ready yet; not counting it as failed", "pod", primaryPodName)
+		return ctrl.Result{}, nil
+	}
+	// After a restart it answers as RESOLVING long before it is Ready, so waiting for the threshold gains nothing.
+	// A stopping pod is left alone, because its preStop hook may be promoting a secondary right now.
+	if podGetErr == nil && !podReady && answers && primaryPod.DeletionTimestamp.IsZero() {
+		if result, hErr := r.failoverHeadlessAG(ctx, ag, primaryPodName, patch); hErr != nil || result != (ctrl.Result{}) {
+			return result, hErr
+		}
+	}
 	threshold := max(time.Duration(af.FailoverThresholdSeconds)*time.Second, 10*time.Second)
 	now := metav1.Now()
 
@@ -2583,7 +2796,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		if err := r.Status().Patch(ctx, ag, patch); err != nil {
 			return ctrl.Result{}, fmt.Errorf("could not set PrimaryNotReadySince: %w", err)
 		}
-		return ctrl.Result{RequeueAfter: threshold}, nil
+		return ctrl.Result{RequeueAfter: primaryDownPoll}, nil
 	}
 
 	elapsed := time.Since(ag.Status.PrimaryNotReadySince.Time)
@@ -2591,8 +2804,15 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		remaining := threshold - elapsed
 		log.Info("Primary pod NotReady; waiting for threshold",
 			"pod", primaryPodName, "elapsed", elapsed.Round(time.Second), "remaining", remaining.Round(time.Second))
-		return ctrl.Result{RequeueAfter: remaining}, nil
+		return ctrl.Result{RequeueAfter: min(remaining, primaryDownPoll)}, nil
 	}
+	return r.failoverAfterThreshold(ctx, ag, primaryPodName, patch, elapsed)
+}
+
+func (r *SQLServerAvailabilityGroupReconciler) failoverAfterThreshold(
+	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, primaryPodName string, patch client.Patch, elapsed time.Duration,
+) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
 
 	// Threshold exceeded — before issuing FAILOVER, verify that no other replica
 	// has already taken over (e.g. via preStop on the outgoing primary). preStop
@@ -2604,27 +2824,23 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		return ctrl.Result{}, err
 	}
 	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
-	for i := range ag.Spec.Replicas {
-		candidatePod := podNameForReplica(ag, i)
-		if candidatePod == primaryPodName {
-			continue
+	observations := observeReplicas(ctx, ag, exec, saPassword)
+	actualPrimary, ambiguous := resolvePrimary(observations)
+	if ambiguous {
+		log.Info("Several replicas report PRIMARY with the same sequence number; not failing over")
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	}
+	if actualPrimary != "" && actualPrimary != primaryPodName {
+		log.Info("Detected preStop-promoted primary; updating status and skipping automatic failover",
+			"newPrimary", actualPrimary, "formerPrimary", primaryPodName)
+		setPrimary(ag, actualPrimary)
+		ag.Status.PrimaryNotReadySince = nil
+		ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
+		clearFailoverBlockedCondition(ag, "PreStopFailoverDetected")
+		if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
+			return ctrl.Result{}, fmt.Errorf("could not update status after detecting preStop failover: %w", sErr)
 		}
-		role, roleErr := exec.GetAGRole(ctx, ag.Namespace, candidatePod, containerName, saPassword, ag.Spec.AGName)
-		if roleErr != nil {
-			continue
-		}
-		if role == agRolePrimary {
-			log.Info("Detected preStop-promoted primary; updating status and skipping automatic failover",
-				"newPrimary", candidatePod, "formerPrimary", primaryPodName)
-			ag.Status.PrimaryReplica = candidatePod
-			ag.Status.PrimaryNotReadySince = nil
-			ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
-			clearFailoverBlockedCondition(ag, "PreStopFailoverDetected")
-			if sErr := r.Status().Patch(ctx, ag, patch); sErr != nil {
-				return ctrl.Result{}, fmt.Errorf("could not update status after detecting preStop failover: %w", sErr)
-			}
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-		}
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
 	// Threshold exceeded and no peer is PRIMARY — select and promote the best synchronous secondary.
@@ -2637,8 +2853,15 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
-	foRes, foErr := exec.ExecSQL(ctx, ag.Namespace, targetPod, containerName, saPassword,
-		sqlutil.FailoverSQL(ag.Spec.AGName))
+	var foRes sqlutil.ExecResult
+	var foErr error
+	// Fence only when the target is known to be ready, so a rejected failover cannot stop a working primary.
+	if actualPrimary == primaryPodName && switchoverTarget(ag, observations, primaryPodName) == targetPod {
+		foErr = switchover(ctx, ag, exec, saPassword, primaryPodName, targetPod, false)
+	} else {
+		foRes, foErr = exec.ExecSQL(ctx, ag.Namespace, targetPod, containerName, saPassword,
+			sqlutil.FailoverSQL(ag.Spec.AGName))
+	}
 	if foErr != nil {
 		if isUnsynchronizedError(foRes, foErr) {
 			log.Info("Failover target not synchronized (error 41142); will retry with another candidate next reconcile", "target", targetPod)
@@ -2648,24 +2871,18 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(ctx context.Con
 		}
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
-
-	ag.Status.PrimaryReplica = targetPod
-	ag.Status.PrimaryNotReadySince = nil
-	ag.Status.Phase = sqlv1alpha1.AGPhaseRunning
-	clearFailoverBlockedCondition(ag, "FailoverSucceeded")
-	apimeta.SetStatusCondition(&ag.Status.Conditions, metav1.Condition{
+	if err := r.completeFailover(ctx, ag, exec, saPassword, patch, targetPod, metav1.Condition{
 		Type:               "Failover",
 		Status:             metav1.ConditionTrue,
 		Reason:             "UnplannedFailover",
 		Message:            fmt.Sprintf("Automatic failover from %s to %s after primary was NotReady for %s", primaryPodName, targetPod, elapsed.Round(time.Second)),
 		ObservedGeneration: ag.Generation,
-		LastTransitionTime: now,
-	})
-	if err := r.Status().Patch(ctx, ag, patch); err != nil {
+		LastTransitionTime: metav1.Now(),
+	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("could not update status after failover: %w", err)
 	}
 	log.Info("Automatic unplanned failover succeeded", "ag", ag.Spec.AGName, "newPrimary", targetPod, "formerPrimary", primaryPodName)
-	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 }
 
 // mapPodToAG maps an AG replica pod back to a reconcile request for its owning
@@ -2705,10 +2922,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcilePVCReclaimPolicy(ctx con
 		return fmt.Errorf("could not list PVCs: %w", err)
 	}
 
-	namePrefix := "mssql-data-" + ag.Name + "-"
 	for i := range pvcList.Items {
 		pvc := &pvcList.Items[i]
-		if !strings.HasPrefix(pvc.Name, namePrefix) {
+		if !isDataPVCFor(pvc.Name, ag.Name) {
 			continue
 		}
 		if pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
@@ -2734,7 +2950,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcilePVCReclaimPolicy(ctx con
 // reconcilePVCSize grows every replica's data PVC in place when spec.storage.dataVolumeSize
 // exceeds its current request. Only increases are ever applied — Kubernetes cannot shrink a
 // bound PVC, and the validating webhook already rejects a spec decrease; this reconciler-side
-// check is defense in depth since the webhook is not enabled by the bundled dist/install.yaml
+// check is defense in depth since the webhook can be disabled
 // (see README).
 //
 // The StatefulSet's volumeClaimTemplates entry is intentionally left untouched: that field is
@@ -2754,12 +2970,11 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcilePVCSize(ctx context.Cont
 		return fmt.Errorf("could not list PVCs: %w", err)
 	}
 
-	namePrefix := "mssql-data-" + ag.Name + "-"
 	resizing := false
 	var blockedReason string
 	for i := range pvcList.Items {
 		pvc := &pvcList.Items[i]
-		if !strings.HasPrefix(pvc.Name, namePrefix) {
+		if !isDataPVCFor(pvc.Name, ag.Name) {
 			continue
 		}
 		current := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
@@ -2940,6 +3155,8 @@ func (r *SQLServerAvailabilityGroupReconciler) SetupWithManager(mgr ctrl.Manager
 			handler.EnqueueRequestsFromMapFunc(r.mapPodToAG),
 			builder.WithPredicates(isManagedAGPod),
 		).
+		// SQL calls can block for up to 30s, so one slow AG must not delay failover for the rest.
+		WithOptions(controller.Options{MaxConcurrentReconciles: 4}).
 		Named("sqlserveravailabilitygroup").
 		Complete(r)
 }

@@ -13,8 +13,10 @@
 # Flow:
 #   1. Identify the primary pod and its node.
 #   2. Cordon the node (mark unschedulable).
-#   3. Force-delete the primary pod.
-#   4. Wait for the operator to promote via the NotReady threshold timer.
+#   3. SIGKILL SQL Server, then force-delete the primary pod. The preStop hook runs even
+#      on a forced deletion; with SQL Server dead it cannot hand the primary role over.
+#   4. Wait for the operator to promote via the NotReady threshold timer. A promotion
+#      before the threshold means that something else did it, which fails the test.
 #   5. Uncordon the node so the replacement pod can be scheduled.
 #   6. Wait for full HEALTHY + SYNCHRONIZED.
 #
@@ -111,7 +113,10 @@ CORDONED_NODE="$NODE"
 # --- Kill the primary ---
 echo "" | tee -a "$REPORT"
 echo "=== KILL: deleting $PRIMARY at $(date -u +%H:%M:%S) ===" | tee -a "$REPORT"
+THRESHOLD=$(kubectl get sqlag mssql-ag -o jsonpath='{.spec.automaticFailover.failoverThresholdSeconds}')
+THRESHOLD=${THRESHOLD:-30}
 kill_start=$(date -u +%s)
+kubectl exec "$PRIMARY" -- bash -c 'kill -9 $(pgrep -x sqlservr)' 2>&1 | tee -a "$REPORT"
 kubectl delete pod "$PRIMARY" --grace-period=0 --force 2>&1 | tee -a "$REPORT"
 
 # --- Wait for the replacement pod to be Pending (unschedulable) ---
@@ -126,8 +131,8 @@ for i in $(seq 1 30); do
 done
 
 # --- Wait for the operator to detect NotReady and fire the threshold timer ---
-# The threshold is 30s. The operator should start the timer immediately and
-# promote after ~30s. We watch the CR status for a primary change.
+# The operator starts the timer when it sees the pod NotReady and promotes when the
+# threshold has passed. We watch the CR status for a primary change.
 echo "  Watching for operator to promote via NotReady threshold timer..." | tee -a "$REPORT"
 FAILOVER_DETECTED=false
 for i in $(seq 1 90); do
@@ -162,6 +167,10 @@ kubectl wait --for=condition=Ready "pod/$PRIMARY" --timeout=120s 2>&1 | tee -a "
 # --- Wait for full sync ---
 echo "  Waiting for full HEALTHY+SYNCHRONIZED..." | tee -a "$REPORT"
 ok=true
+if [ "$elapsed" -lt "$THRESHOLD" ]; then
+    echo "  FAIL: promoted after ${elapsed}s, before the ${THRESHOLD}s threshold" | tee -a "$REPORT"
+    ok=false
+fi
 if ! wait_ready "$READY_CAP" 2>&1 | tee -a "$REPORT"; then
     ok=false
 fi
@@ -173,6 +182,7 @@ echo "" | tee -a "$REPORT"
 echo "=== TEST D SUMMARY (Slow-Path Failover) ===" | tee -a "$REPORT"
 echo "Pod killed:       $PRIMARY" | tee -a "$REPORT"
 echo "New primary:      $(get_primary)" | tee -a "$REPORT"
+echo "Promoted after:   ${elapsed}s (threshold ${THRESHOLD}s)" | tee -a "$REPORT"
 echo "Node cordoned:    $NODE" | tee -a "$REPORT"
 echo "Total time:       ${dur}s" | tee -a "$REPORT"
 echo "Result:           $($ok && echo PASS || echo FAIL)" | tee -a "$REPORT"
@@ -183,3 +193,4 @@ echo '  - "Primary NotReady threshold exceeded; selecting failover target"' | te
 echo '  - "Automatic unplanned failover succeeded"' | tee -a "$REPORT"
 echo "" | tee -a "$REPORT"
 echo "Completed: $(date -u)" | tee -a "$REPORT"
+$ok
