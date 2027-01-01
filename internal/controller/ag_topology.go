@@ -54,6 +54,12 @@ func isReachable(observations []replicaObservation, pod string) bool {
 	return slices.ContainsFunc(observations, func(o replicaObservation) bool { return o.Pod == pod && o.Reachable })
 }
 
+func servesAsPrimary(observations []replicaObservation, pod string) bool {
+	return slices.ContainsFunc(observations, func(o replicaObservation) bool {
+		return o.Pod == pod && o.Reachable && o.Role == agRolePrimary
+	})
+}
+
 // primaryLost reports that the primary answers neither the operator nor any secondary that can be asked.
 func primaryLost(observations []replicaObservation, primary string) bool {
 	if isReachable(observations, primary) {

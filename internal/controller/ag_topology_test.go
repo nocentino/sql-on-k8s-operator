@@ -79,6 +79,22 @@ func TestHasHiddenPrimary(t *testing.T) {
 	}
 }
 
+func TestServesAsPrimary(t *testing.T) {
+	for name, tc := range map[string]struct {
+		observation replicaObservation
+		want        bool
+	}{
+		"primary":               {observed("ag-0", agRolePrimary, 1, true, true), true},
+		"restarted":             {observed("ag-0", agRoleResolving, 1, true, false), false},
+		"no answer":             {replicaObservation{Pod: "ag-0"}, false},
+		"another pod took over": {observed("ag-1", agRolePrimary, 1, true, true), false},
+	} {
+		if got := servesAsPrimary([]replicaObservation{tc.observation}, "ag-0"); got != tc.want {
+			t.Errorf("%s: servesAsPrimary() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 func TestPrimaryLost(t *testing.T) {
 	frozen := replicaObservation{Pod: "ag-0"}
 	connected := observed("ag-1", agRoleSecondary, 1, true, true)

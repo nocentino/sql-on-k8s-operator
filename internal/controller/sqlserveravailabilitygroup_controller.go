@@ -1388,18 +1388,6 @@ func startingUp(pod *corev1.Pod, now time.Time) bool {
 	return false
 }
 
-func (r *SQLServerAvailabilityGroupReconciler) servesAsPrimary(
-	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string,
-) bool {
-	saPassword, err := r.getSAPassword(ctx, ag)
-	if err != nil {
-		return false
-	}
-	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
-	role, err := exec.GetAGRole(ctx, ag.Namespace, podName, containerName, saPassword, ag.Spec.AGName)
-	return err == nil && role == agRolePrimary
-}
-
 // isPodReady returns true if the pod has a Ready condition with status True.
 func isPodReady(pod *corev1.Pod) bool {
 	if pod == nil {
@@ -1930,8 +1918,8 @@ func hasHealthyPeer(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) 
 const (
 	// reattachTimeout limits how long a failover waits for the first secondary to follow the new primary.
 	reattachTimeout = 40 * time.Second
-	// reconnectAfter exceeds the few seconds a healthy connection needs, but not SQL Server's 10 s connection timeout.
-	reconnectAfter = 8 * time.Second
+	// reconnectAfter exceeds SQL Server's 10 s connection timeout: its own retry is faster than an endpoint restart.
+	reconnectAfter = 13 * time.Second
 	// reattachPoll keeps a frozen former primary from slowing down the others.
 	reattachPoll = 2 * time.Second
 	// reattachSettle lets a secondary that has connected to the new primary synchronize in peace.
@@ -2689,7 +2677,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(
 	}
 
 	// Primary is NotReady (or missing).
-	if podGetErr == nil && startingUp(primaryPod, time.Now()) && r.servesAsPrimary(ctx, ag, primaryPodName) {
+	if podGetErr == nil && startingUp(primaryPod, time.Now()) && servesAsPrimary(latest, primaryPodName) {
 		log.Info("Primary has just started and is not Ready yet; not counting it as failed", "pod", primaryPodName)
 		return ctrl.Result{}, nil
 	}
