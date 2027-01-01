@@ -56,7 +56,7 @@ start_hammerdb() {
         -e RUN_MODE=load -e BENCHMARK=tprocc \
         hammerdb > /tmp/hammerdb-test-b-load.log 2>&1 &
     HAMMERDB_PID=$!
-    echo "  HammerDB started (PID $HAMMERDB_PID)"
+    echo "  HammerDB started (PID $HAMMERDB_PID)" | tee -a "$REPORT"
     cd "$DIR"
 }
 
@@ -79,8 +79,8 @@ trap "kill $MONITOR_PID $LOGBACKUP_PID 2>/dev/null; stop_hammerdb; true" EXIT
 echo "Starting unplanned failover test (TPCC-5G load)..." | tee "$REPORT"
 echo "Ready cap: ${READY_CAP}s" | tee -a "$REPORT"
 
-# Start HammerDB — no ramp-up per test plan
-start_hammerdb 2>&1 | tee -a "$REPORT"
+# Start HammerDB — no ramp-up per test plan. Not in a pipe: that would lose HAMMERDB_PID.
+start_hammerdb
 echo "Letting HammerDB run 5 minutes before starting kills..." | tee -a "$REPORT"
 sleep 300
 
@@ -99,9 +99,6 @@ for i in 1 2 3; do
     PRIMARY=$(get_primary) || { echo "  FAIL: cannot determine primary" | tee -a "$REPORT"; ABORTED=true; break; }
     echo "=== KILL $i/3: deleting $PRIMARY at $(date -u +%H:%M:%S) ===" | tee -a "$REPORT"
     KILLED_PODS+=("$PRIMARY")
-
-    # Stop HammerDB before kill (it will disconnect anyway)
-    stop_hammerdb
 
     kill_start=$(date -u +%s)
     kubectl delete pod "$PRIMARY" --force --grace-period=0 2>&1 | tee -a "$REPORT"
@@ -125,11 +122,12 @@ for i in 1 2 3; do
     echo "  Result: ${dur}s $($ok && echo PASS || echo FAIL) ${note:-}" | tee -a "$REPORT"
     echo "  New primary: $NEW_PRIMARY" | tee -a "$REPORT"
 
-    # Restart HammerDB after recovery
+    # The failover broke HammerDB's connections, and it does not reconnect.
     echo "  Restarting HammerDB after failover..." | tee -a "$REPORT"
+    stop_hammerdb
     sleep 5
-    start_hammerdb 2>&1 | tee -a "$REPORT"
-    sleep 10  # let load ramp briefly
+    start_hammerdb
+    sleep 60  # the next failover needs a running load
 done
 
 stop_hammerdb

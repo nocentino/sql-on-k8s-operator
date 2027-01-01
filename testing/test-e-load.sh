@@ -7,8 +7,7 @@
 # synchronous secondary.
 #
 # Mirrors test-e-sigstop-stub.sh but adds HammerDB load and runs 3 rounds.
-# Per test plan: stop HammerDB before SIGSTOP (it disconnects anyway), restart
-# after full recovery.
+# HammerDB keeps running through the freeze and is restarted after full recovery.
 set -uo pipefail
 SA='YourStrong!Passw0rd'
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -64,7 +63,7 @@ start_hammerdb() {
         -e RUN_MODE=load -e BENCHMARK=tprocc \
         hammerdb > /tmp/hammerdb-test-e-load.log 2>&1 &
     HAMMERDB_PID=$!
-    echo "  HammerDB started (PID $HAMMERDB_PID)"
+    echo "  HammerDB started (PID $HAMMERDB_PID)" | tee -a "$REPORT"
     cd "$DIR"
 }
 
@@ -100,8 +99,8 @@ trap cleanup EXIT
 echo "Starting SIGSTOP gray-failure test (TPCC-5G load)..." | tee "$REPORT"
 echo "Ready cap: ${READY_CAP}s" | tee -a "$REPORT"
 
-# Start HammerDB — no ramp-up per test plan
-start_hammerdb 2>&1 | tee -a "$REPORT"
+# Start HammerDB — no ramp-up per test plan. Not in a pipe: that would lose HAMMERDB_PID.
+start_hammerdb
 echo "Letting HammerDB run 2 minutes before starting SIGSTOP rounds..." | tee -a "$REPORT"
 sleep 120
 
@@ -120,9 +119,6 @@ for i in 1 2 3; do
     PRIMARY=$(get_primary) || { echo "  FAIL: cannot determine primary" | tee -a "$REPORT"; ABORTED=true; break; }
     echo "=== SIGSTOP $i/3: freezing $PRIMARY at $(date -u +%H:%M:%S) ===" | tee -a "$REPORT"
     STOPPED_PODS+=("$PRIMARY")
-
-    # Stop HammerDB before freeze — it will disconnect when primary goes NotReady anyway
-    stop_hammerdb
 
     stop_start=$(date -u +%s)
 
@@ -198,11 +194,12 @@ for i in 1 2 3; do
     echo "  Result: ${dur}s $($ok && echo PASS || echo FAIL) ${note:-}" | tee -a "$REPORT"
     echo "  New primary: $NEW_PRIMARY" | tee -a "$REPORT"
 
-    # Restart HammerDB after recovery
+    # The failover broke HammerDB's connections, and it does not reconnect.
     echo "  Restarting HammerDB after failover..." | tee -a "$REPORT"
+    stop_hammerdb
     sleep 5
-    start_hammerdb 2>&1 | tee -a "$REPORT"
-    sleep 10
+    start_hammerdb
+    sleep 60  # the next failover needs a running load
 done
 
 stop_hammerdb

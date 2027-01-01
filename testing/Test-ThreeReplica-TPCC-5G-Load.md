@@ -29,7 +29,7 @@ Store all logs and outputs in a structured directory for post-test analysis in .
 4. **Load Testing & Failover Execution**:
     - Start a HammerDB TPC-C workload (50 warehouses) and initiate the 1-second health monitor. Run a log backup loop every 30 seconds to NUL. 
     - For the hammerdb test, use https://github.com/nocentino/hammerdb and set up the hammerdb.env file properly.
-    - On a failover you'll need to restart the hammerdb test since it will disconnect.
+    - Keep HammerDB running during the failover. It will disconnect, so restart it after recovery.
     - Also, no rampup time is needed, just start counting right away.
     - Run the tests for 5 minutes (2 minutes for Test E), then perform the failovers. 
     - A real DBA wouldn't attempt this failover until the databaes are heathly and synchronized, so we should do the same here. Don't block the tests on time, but replication state, but cap out the test at 120 seconds (300 seconds for Test E). if a replica is lost and permanently not healthy, fail the test.

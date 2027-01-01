@@ -86,7 +86,7 @@ start_hammerdb() {
         -e RUN_MODE=load -e BENCHMARK=tprocc \
         hammerdb > /tmp/hammerdb-test-a-load.log 2>&1 &
     HAMMERDB_PID=$!
-    echo "  HammerDB started (PID $HAMMERDB_PID)"
+    echo "  HammerDB started (PID $HAMMERDB_PID)" | tee -a "$REPORT"
     cd "$DIR"
 }
 
@@ -109,8 +109,8 @@ trap "kill $MONITOR_PID $LOGBACKUP_PID 2>/dev/null; stop_hammerdb; true" EXIT
 echo "Starting planned failover test (TPCC-5G load)..." | tee "$REPORT"
 echo "Ready cap: ${READY_CAP}s" | tee -a "$REPORT"
 
-# Start HammerDB — no ramp-up per test plan
-start_hammerdb 2>&1 | tee -a "$REPORT"
+# Start HammerDB — no ramp-up per test plan. Not in a pipe: that would lose HAMMERDB_PID.
+start_hammerdb
 echo "Letting HammerDB run 5 minutes before starting failovers..." | tee -a "$REPORT"
 sleep 300
 
@@ -144,9 +144,6 @@ for i in 0 1 2; do
         ABORTED=true; break
     fi
 
-    # Stop HammerDB before failover to avoid connection errors during transition
-    stop_hammerdb
-
     fo_start=$(date -u +%s)
     note=""
     # Otherwise the old primary keeps confirming writes that the new one never receives.
@@ -175,11 +172,12 @@ for i in 0 1 2; do
     $ok && FO_RESULTS+=("PASS") || FO_RESULTS+=("FAIL")
     echo "  Result: ${dur}s $($ok && echo PASS || echo FAIL) ${note:-}" | tee -a "$REPORT"
 
-    # Restart HammerDB after failover
+    # The failover broke HammerDB's connections, and it does not reconnect.
     echo "  Restarting HammerDB after failover..." | tee -a "$REPORT"
+    stop_hammerdb
     sleep 5
-    start_hammerdb 2>&1 | tee -a "$REPORT"
-    sleep 10  # let load ramp briefly
+    start_hammerdb
+    sleep 60  # the next failover needs a running load
 done
 
 stop_hammerdb

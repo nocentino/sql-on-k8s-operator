@@ -289,7 +289,7 @@ Test C checks: (1) primary moved, (2) old primary=SECONDARY, (3) new primary det
 
 ## L37: HammerDB must be restarted after failover — connections don't auto-reconnect
 **Observation**: HammerDB TPC-C connections point at the listener IP/port. After failover, the listener re-points to the new primary, but existing HammerDB connections are broken (they were TCP connections to the old primary process). HammerDB doesn't auto-reconnect; it must be stopped and restarted.
-**Rule**: When testing with HammerDB, stop HammerDB before failover (to avoid error noise), restart after recovery. In production, applications should use connection retry logic — the listener IP doesn't change, just the backing endpoint.
+**Rule**: When testing with HammerDB, keep it running through the failover so that the failover happens under load, and restart it after recovery. In production, applications should use connection retry logic — the listener IP doesn't change, just the backing endpoint.
 
 ## L38: PreStop hook detects new primary within 3s of delete across all rounds under load
 **Evidence**: In all 3 rounds of Test C, a surviving pod reported role=PRIMARY within 3 seconds of the `kubectl delete` command. This confirms the preStop hook's `ALTER AG FAILOVER` completes before the grace period expires, even under active TPC-C load with dirty pages.

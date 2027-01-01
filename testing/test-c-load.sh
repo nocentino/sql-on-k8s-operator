@@ -57,7 +57,7 @@ start_hammerdb() {
         -e RUN_MODE=load -e BENCHMARK=tprocc \
         hammerdb > /tmp/hammerdb-test-c-load.log 2>&1 &
     HAMMERDB_PID=$!
-    echo "  HammerDB started (PID $HAMMERDB_PID)"
+    echo "  HammerDB started (PID $HAMMERDB_PID)" | tee -a "$REPORT"
     cd "$DIR"
 }
 
@@ -87,8 +87,8 @@ if ! wait_ready "$READY_CAP" 2>&1 | tee -a "$REPORT"; then
     exit 1
 fi
 
-# Start HammerDB — no ramp-up per test plan
-start_hammerdb 2>&1 | tee -a "$REPORT"
+# Start HammerDB — no ramp-up per test plan. Not in a pipe: that would lose HAMMERDB_PID.
+start_hammerdb
 echo "Letting HammerDB run 5 minutes before starting deletes..." | tee -a "$REPORT"
 sleep 300
 
@@ -108,9 +108,6 @@ for round in 1 2 3; do
 
     OLD_PRIMARY=$(get_primary) || { echo "  FAIL: cannot determine primary" | tee -a "$REPORT"; FAIL_COUNT=$((FAIL_COUNT+1)); continue; }
     echo "  Current primary: $OLD_PRIMARY" | tee -a "$REPORT"
-
-    # Stop HammerDB before delete (it will disconnect anyway)
-    stop_hammerdb
 
     delete_start=$(date -u +%s)
     echo "  Deleting $OLD_PRIMARY with grace-period=30 at $(date -u +%H:%M:%S)..." | tee -a "$REPORT"
@@ -148,8 +145,9 @@ for round in 1 2 3; do
         dur=$((delete_end - delete_start))
         echo "  Duration: ${dur}s FAIL" | tee -a "$REPORT"
         # Try restarting hammerdb anyway
-        start_hammerdb 2>&1 | tee -a "$REPORT"
-        sleep 10
+        stop_hammerdb
+        start_hammerdb
+        sleep 60
         continue
     fi
 
@@ -214,11 +212,12 @@ for round in 1 2 3; do
         FAIL_COUNT=$((FAIL_COUNT+1))
     fi
 
-    # Restart HammerDB after recovery
+    # The failover broke HammerDB's connections, and it does not reconnect.
     echo "  Restarting HammerDB..." | tee -a "$REPORT"
+    stop_hammerdb
     sleep 5
-    start_hammerdb 2>&1 | tee -a "$REPORT"
-    sleep 10
+    start_hammerdb
+    sleep 60  # the next failover needs a running load
 done
 
 stop_hammerdb
