@@ -18,6 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 package controller
 
 import (
+	"slices"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -91,6 +92,26 @@ func TestServesAsPrimary(t *testing.T) {
 	} {
 		if got := servesAsPrimary([]replicaObservation{tc.observation}, "ag-0"); got != tc.want {
 			t.Errorf("%s: servesAsPrimary() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestHungConnections(t *testing.T) {
+	primary := observed("ag-0", agRolePrimary, 2, true, true)
+	one, two := observed("ag-1", agRoleResolving, 1, true, false), observed("ag-2", agRoleSecondary, 1, true, false)
+	for name, tc := range map[string]struct {
+		observations []replicaObservation
+		connected    string
+		want         []string
+	}{
+		"no replica is connected":      {[]replicaObservation{primary, one, two}, "", []string{"ag-1", "ag-2"}},
+		"one replica is connected":     {[]replicaObservation{primary, one, two}, "ag-2", nil},
+		"a lost replica is left alone": {[]replicaObservation{primary, {Pod: "ag-1"}, two}, "", []string{"ag-2"}},
+		"nobody answers":               {[]replicaObservation{primary, {Pod: "ag-1"}, {Pod: "ag-2"}}, "", nil},
+	} {
+		replicas := map[string]sqlutil.ReplicaConfig{"ag-0": {Connected: true}, tc.connected: {Connected: true}}
+		if got := hungConnections(tc.observations, replicas, "ag-0"); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: hungConnections() = %v, want %v", name, got, tc.want)
 		}
 	}
 }

@@ -1918,6 +1918,8 @@ func hasHealthyPeer(ag *sqlv1alpha1.SQLServerAvailabilityGroup, podName string) 
 const (
 	// reattachTimeout limits how long a failover waits for the first secondary to follow the new primary.
 	reattachTimeout = 40 * time.Second
+	// firstConnection is when a new primary must have connected to a replica: it takes up to 2.5 s, or hangs.
+	firstConnection = 4 * time.Second
 	// reconnectAfter exceeds SQL Server's 10 s connection timeout: its own retry is faster than an endpoint restart.
 	reconnectAfter = 13 * time.Second
 	// reattachPoll keeps a frozen former primary from slowing down the others.
@@ -1945,6 +1947,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
 	next := map[string]time.Time{}
 	gap := map[string]time.Duration{}
 	asked := map[string]bool{}
+	checked := false
 	for ctx.Err() == nil {
 		pollCtx, stop := context.WithTimeout(ctx, reattachPoll)
 		observations := observeReplicas(pollCtx, ag, exec, saPassword)
@@ -1961,6 +1964,14 @@ func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
 			}
 			if tried, ok := firstTry[o.Pod]; ok && !o.Connected && time.Since(tried) >= reconnectAfter {
 				disconnected = append(disconnected, o.Pod)
+			}
+		}
+		if !checked && time.Since(start) >= firstConnection {
+			if replicas, err := exec.GetReplicaConfig(ctx, ag.Namespace, ag.Status.PrimaryReplica, containerName, saPassword, ag.Spec.AGName); err == nil {
+				checked = true
+				if hung := hungConnections(observations, replicas, ag.Status.PrimaryReplica); len(hung) > 0 {
+					disconnected = hung
+				}
 			}
 		}
 		if len(disconnected) > 0 {

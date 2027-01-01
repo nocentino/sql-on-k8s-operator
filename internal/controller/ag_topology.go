@@ -60,6 +60,21 @@ func servesAsPrimary(observations []replicaObservation, pod string) bool {
 	})
 }
 
+// hungConnections returns the replicas that answer the operator if the primary is connected to none of them.
+func hungConnections(observations []replicaObservation, replicas map[string]sqlutil.ReplicaConfig, primary string) []string {
+	var pods []string
+	for _, o := range observations {
+		if o.Pod == primary || !o.Reachable {
+			continue
+		}
+		if replicas[o.Pod].Connected {
+			return nil
+		}
+		pods = append(pods, o.Pod)
+	}
+	return pods
+}
+
 // primaryLost reports that the primary answers neither the operator nor any secondary that can be asked.
 func primaryLost(observations []replicaObservation, primary string) bool {
 	if isReachable(observations, primary) {
