@@ -105,24 +105,13 @@ func (e *Executor) ExecSQL(ctx context.Context, namespace, podName, containerNam
 		return ExecResult{}, fmt.Errorf("could not create SPDY executor: %w", err)
 	}
 
-	var stdout, stderr bytes.Buffer
+	var result ExecResult
 	for range maxDialAttempts {
-		stdout.Reset()
-		stderr.Reset()
-		err = exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-			// The trailing GO makes sqlcmd execute the batch before EOF.
-			Stdin:  strings.NewReader(query + "\nGO\n"),
-			Stdout: &stdout,
-			Stderr: &stderr,
-		})
+		// The trailing GO makes sqlcmd execute the batch before EOF.
+		result, err = streamWithDeadline(ctx, exec, query+"\nGO\n")
 		if !isDialError(err) || ctx.Err() != nil {
 			break
 		}
-	}
-
-	result := ExecResult{
-		Stdout: strings.TrimSpace(stdout.String()),
-		Stderr: strings.TrimSpace(stderr.String()),
 	}
 
 	if err != nil {
@@ -131,6 +120,29 @@ func (e *Executor) ExecSQL(ctx context.Context, namespace, podName, containerNam
 			result.Stdout, result.Stderr, err)
 	}
 	return result, nil
+}
+
+// streamWithDeadline returns when ctx ends. StreamWithContext alone does not: it ignores ctx while it waits
+// for the API server's answer, which takes about 30 s when the pod's node is gone.
+func streamWithDeadline(ctx context.Context, exec remotecommand.Executor, stdin string) (ExecResult, error) {
+	type outcome struct {
+		result ExecResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var stdout, stderr bytes.Buffer
+		err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{
+			Stdin: strings.NewReader(stdin), Stdout: &stdout, Stderr: &stderr,
+		})
+		done <- outcome{ExecResult{strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String())}, err}
+	}()
+	select {
+	case o := <-done:
+		return o.result, o.err
+	case <-ctx.Done():
+		return ExecResult{}, ctx.Err()
+	}
 }
 
 // maxDialAttempts covers clusters whose API server reaches the nodes through a tunnel: when a node is lost,

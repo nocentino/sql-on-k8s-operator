@@ -18,10 +18,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 package sqlutil
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 )
 
 func TestSanitizeIdentifier(t *testing.T) {
@@ -231,6 +237,27 @@ func TestParseLocalReplicaState(t *testing.T) {
 	}
 	if _, err = parseLocalReplicaState("REPLICA|PRIMARY|HEALTHY|CONNECTED|x|1|1|0"); err == nil {
 		t.Error("expected an error for a malformed sequence number")
+	}
+}
+
+func TestExecSQLReturnsWhenTheNodeIsGone(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	defer server.Close()
+	defer close(release)
+	config := &rest.Config{Host: server.URL}
+	client, err := kubernetes.NewForConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := (&Executor{Client: client, RestConfig: config}).ExecSQL(ctx, "ns", "ag-0", "mssql", "", "SELECT 1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("ExecSQL() error = %v, want a timeout", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("ExecSQL() returned after %v, want about 200ms", took)
 	}
 }
 
