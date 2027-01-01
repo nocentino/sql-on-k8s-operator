@@ -18,6 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 package controller
 
 import (
+	"slices"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -79,6 +80,57 @@ func TestHasHiddenPrimary(t *testing.T) {
 	}
 }
 
+func TestServesAsPrimary(t *testing.T) {
+	for name, tc := range map[string]struct {
+		observation replicaObservation
+		want        bool
+	}{
+		"primary":               {observed("ag-0", agRolePrimary, 1, true, true), true},
+		"restarted":             {observed("ag-0", agRoleResolving, 1, true, false), false},
+		"no answer":             {replicaObservation{Pod: "ag-0"}, false},
+		"another pod took over": {observed("ag-1", agRolePrimary, 1, true, true), false},
+	} {
+		if got := servesAsPrimary([]replicaObservation{tc.observation}, "ag-0"); got != tc.want {
+			t.Errorf("%s: servesAsPrimary() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestHungConnections(t *testing.T) {
+	primary := observed("ag-0", agRolePrimary, 2, true, true)
+	one, two := observed("ag-1", agRoleResolving, 1, true, false), observed("ag-2", agRoleSecondary, 1, true, false)
+	for name, tc := range map[string]struct {
+		observations []replicaObservation
+		connected    string
+		want         []string
+	}{
+		"no replica is connected":      {[]replicaObservation{primary, one, two}, "", []string{"ag-1", "ag-2"}},
+		"one replica is connected":     {[]replicaObservation{primary, one, two}, "ag-2", nil},
+		"a lost replica is left alone": {[]replicaObservation{primary, {Pod: "ag-1"}, two}, "", []string{"ag-2"}},
+		"nobody answers":               {[]replicaObservation{primary, {Pod: "ag-1"}, {Pod: "ag-2"}}, "", nil},
+	} {
+		replicas := map[string]sqlutil.ReplicaConfig{"ag-0": {Connected: true}, tc.connected: {Connected: true}}
+		if got := hungConnections(tc.observations, replicas, "ag-0"); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: hungConnections() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestPeersReachable(t *testing.T) {
+	primary, answers, silent := replicaObservation{Pod: "ag-0"}, observed("ag-1", agRoleSecondary, 1, true, false), replicaObservation{Pod: "ag-2"}
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{}
+	if !peersReachable(ag, []replicaObservation{primary, answers}, "ag-0") {
+		t.Error("the lost primary itself must not count")
+	}
+	if peersReachable(ag, []replicaObservation{primary, answers, silent}, "ag-0") {
+		t.Error("a silent replica may have been promoted")
+	}
+	ag.Status.DegradedReplicas = []string{"ag-2"}
+	if !peersReachable(ag, []replicaObservation{primary, answers, silent}, "ag-0") {
+		t.Error("a degraded replica is never promoted")
+	}
+}
+
 func TestPrimaryLost(t *testing.T) {
 	frozen := replicaObservation{Pod: "ag-0"}
 	connected := observed("ag-1", agRoleSecondary, 1, true, true)
@@ -94,6 +146,42 @@ func TestPrimaryLost(t *testing.T) {
 	} {
 		if got := primaryLost(tc.observations, "ag-0"); got != tc.want {
 			t.Errorf("%s: primaryLost() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestFailoverTargetHasTheMostLog(t *testing.T) {
+	ag := bootstrapAGFixture(sqlv1alpha1.AGClusterTypeExternal)
+	ag.Spec.Replicas = append(ag.Spec.Replicas, ag.Spec.Replicas[0])
+	with := func(o replicaObservation, lsn string) replicaObservation { o.HardenedLSN = lsn; return o }
+	former := replicaObservation{Pod: "ag-0"}
+	less := with(observed("ag-1", agRoleSecondary, 5, true, false), "0188320")
+	more := with(observed("ag-2", agRoleSecondary, 5, true, false), "0188368")
+
+	if got := chooseHeadlessTarget(ag, []replicaObservation{former, less, more}, "ag-0"); got != "ag-2" {
+		t.Errorf("chooseHeadlessTarget() = %q, want ag-2", got)
+	}
+	notReady, behind := more, more
+	notReady.FailoverReady = false
+	behind.Sequence = 4
+	for name, tc := range map[string]struct {
+		observations []replicaObservation
+		want         string
+	}{
+		"most log":                        {[]replicaObservation{former, less, more}, "ag-2"},
+		"ready before most log":           {[]replicaObservation{former, less, notReady}, "ag-1"},
+		"missed a change of the AG":       {[]replicaObservation{former, {Pod: "ag-1"}, behind, observed("ag-3", agRoleSecondary, 5, true, false)}, "ag-1"},
+		"reachable before unreachable":    {[]replicaObservation{former, {Pod: "ag-1"}, notReady}, "ag-2"},
+		"only an unreachable one is left": {[]replicaObservation{former, {Pod: "ag-1"}, {Pod: "ag-2"}}, "ag-1"},
+	} {
+		replicas := ag.DeepCopy()
+		for len(replicas.Spec.Replicas) < len(tc.observations) {
+			async := ag.Spec.Replicas[0]
+			async.AvailabilityMode = sqlv1alpha1.AsynchronousCommit
+			replicas.Spec.Replicas = append(replicas.Spec.Replicas, async)
+		}
+		if got := selectFailoverTarget(replicas, tc.observations, "ag-0"); got != tc.want {
+			t.Errorf("%s: selectFailoverTarget() = %q, want %q", name, got, tc.want)
 		}
 	}
 }

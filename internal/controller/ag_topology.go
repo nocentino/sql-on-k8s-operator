@@ -18,6 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sync"
@@ -51,6 +52,35 @@ func observeReplicas(
 
 func isReachable(observations []replicaObservation, pod string) bool {
 	return slices.ContainsFunc(observations, func(o replicaObservation) bool { return o.Pod == pod && o.Reachable })
+}
+
+func servesAsPrimary(observations []replicaObservation, pod string) bool {
+	return slices.ContainsFunc(observations, func(o replicaObservation) bool {
+		return o.Pod == pod && o.Reachable && o.Role == agRolePrimary
+	})
+}
+
+// peersReachable reports that no other replica can have been promoted unnoticed: each one answers, or is
+// degraded and therefore never promoted.
+func peersReachable(ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation, primary string) bool {
+	return !slices.ContainsFunc(observations, func(o replicaObservation) bool {
+		return o.Pod != primary && !o.Reachable && !isDegraded(ag, o.Pod)
+	})
+}
+
+// hungConnections returns the replicas that answer the operator if the primary is connected to none of them.
+func hungConnections(observations []replicaObservation, replicas map[string]sqlutil.ReplicaConfig, primary string) []string {
+	var pods []string
+	for _, o := range observations {
+		if o.Pod == primary || !o.Reachable {
+			continue
+		}
+		if replicas[o.Pod].Connected {
+			return nil
+		}
+		pods = append(pods, o.Pod)
+	}
+	return pods
 }
 
 // primaryLost reports that the primary answers neither the operator nor any secondary that can be asked.
@@ -105,6 +135,44 @@ func hasHiddenPrimary(observations []replicaObservation) bool {
 	return connected && unreachable
 }
 
+func isFailoverCandidate(ag *sqlv1alpha1.SQLServerAvailabilityGroup, i int) bool {
+	spec := effectiveReplica(ag, i)
+	return spec.AvailabilityMode == sqlv1alpha1.SynchronousCommit && spec.FailoverMode == sqlv1alpha1.FailoverModeAutomatic
+}
+
+// selectFailoverTarget returns the best replica to promote, or "". SQL Server still refuses one that was not
+// synchronized. The one with the most log comes first, because any replica with more log than the new primary
+// has to undo it before it can follow, and writes wait for that. An unreachable replica is the last resort.
+func selectFailoverTarget(
+	ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation, formerPrimary string,
+) string {
+	var newest int64
+	for _, o := range observations {
+		newest = max(newest, o.Sequence)
+	}
+	rank := func(ok bool) int {
+		if ok {
+			return 1
+		}
+		return 0
+	}
+	var best replicaObservation
+	for i, o := range observations {
+		// A lower sequence number means that the replica missed a change of the AG, possibly its own removal from it.
+		if o.Pod == formerPrimary || !isFailoverCandidate(ag, i) || (o.Reachable && o.Sequence < newest) {
+			continue
+		}
+		if best.Pod == "" || cmp.Or(
+			cmp.Compare(rank(o.Reachable), rank(best.Reachable)),
+			cmp.Compare(rank(o.FailoverReady), rank(best.FailoverReady)),
+			cmp.Compare(o.HardenedLSN, best.HardenedLSN),
+		) > 0 {
+			best = o
+		}
+	}
+	return best.Pod
+}
+
 // chooseHeadlessTarget returns a replica known to hold all committed data, or "" if none is provably safe.
 func chooseHeadlessTarget(
 	ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation, formerPrimary string,
@@ -117,6 +185,7 @@ func chooseHeadlessTarget(
 		allReachable = allReachable && (o.Reachable || isDegraded(ag, o.Pod))
 	}
 	formerIsSafe := false
+	var best replicaObservation
 	for i, o := range observations {
 		if !o.Reachable || !o.FailoverReady || o.Sequence != newest {
 			continue
@@ -125,10 +194,12 @@ func chooseHeadlessTarget(
 			formerIsSafe = true
 			continue
 		}
-		spec := effectiveReplica(ag, i)
-		if spec.AvailabilityMode == sqlv1alpha1.SynchronousCommit && spec.FailoverMode == sqlv1alpha1.FailoverModeAutomatic {
-			return o.Pod
+		if isFailoverCandidate(ag, i) && (best.Pod == "" || o.HardenedLSN > best.HardenedLSN) {
+			best = o
 		}
+	}
+	if best.Pod != "" {
+		return best.Pod
 	}
 	// An unreachable peer may have been promoted since, which would make the former primary stale.
 	if formerIsSafe && allReachable {

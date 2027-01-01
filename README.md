@@ -166,8 +166,10 @@ In practice, a full storage-backend outage (e.g. the underlying CSI driver going
 | Non-yielding scheduler | → Ready | `system` = error | Layer 2 |
 | Memory pressure | → Ready | `resource` = error | Layer 2 |
 | Worker deadlock | → Ready | `query_processing` = error | Layer 2 |
+| Frozen SQL Server process | → Ready for another 30 to 45 s | no answer | Layer 2 |
+| Node lost | → Ready for about another 40 s | no answer | Layer 2 |
 
-If `sp_server_diagnostics` cannot be reached (exec error, SQL temporarily slow), the operator treats the result conservatively as healthy. Layer 1 remains the authority for true liveness failures.
+If `sp_server_diagnostics` cannot be run, or the primary does not answer at all (a frozen process, a lost node), the operator looks again every few seconds. The primary counts as failed after 3 failed attempts in a row, or at once if the secondaries have lost their connection to it too. Then the same `failoverThresholdSeconds` timer starts. If the primary answers again before it expires, nothing happens. With automatic failover enabled, the operator checks the primary every 15 s.
 
 ### `healthThreshold` configuration
 
@@ -217,14 +219,15 @@ Changing the image, `resources`, `nodeSelector`, `tolerations`, `mssqlConf`, `ti
 
 When the primary pod crashes or is force-deleted (`--grace-period=0`), the preStop hook cannot run. The operator detects the failure through Kubernetes pod readiness and promotes a secondary:
 
-1. The kubelet marks the primary pod `NotReady`. The operator starts the `failoverThresholdSeconds` countdown.
-2. After the threshold expires (default 30 s), the operator selects the best synchronous secondary and issues `ALTER AVAILABILITY GROUP FAILOVER` on it.
-3. The new primary begins serving requests. The listener Service selector is updated.
-4. The killed pod restarts and re-joins the AG in `RESOLVING` state. The operator issues `SET (ROLE = SECONDARY)` to transition it. A **primary guard** ensures the operator never re-seats the pod recorded as the current primary — after a planned failover, the outgoing primary's DMVs can briefly report the new primary as a RESOLVING secondary, and re-seating it would wreck the AG.
-5. If `SET (ROLE = SECONDARY)` fails with Msg 41104 (stale AG resource state), the operator escalates:
+1. The kubelet marks the primary pod `NotReady`. The operator starts the `failoverThresholdSeconds` countdown and checks the pod every 2 s.
+2. If SQL Server on that pod answers again but is no longer PRIMARY, it has restarted and lost the role. The operator fails over at once. It does the same when the container has restarted and the secondaries have lost their connection to it, even if SQL Server does not answer yet, provided that every other replica answers. This is the usual case after a crash. Otherwise, the operator fails over when the threshold expires (default 30 s).
+3. The operator issues `ALTER AVAILABILITY GROUP FAILOVER` on the best synchronous secondary (see [Replica selection](#replica-selection)) and points the listener Service at it.
+4. The new primary can hold every write until a synchronous secondary follows it. The operator therefore issues `SET (ROLE = SECONDARY)` on the other replicas right away and repeats it until one is synchronized. If the new primary is connected to no replica after 4 s, or a replica still has no connection to it after 13 s, the operator restarts the HADR endpoints on both.
+5. The killed pod restarts and re-joins the AG in `RESOLVING` state. The operator issues `SET (ROLE = SECONDARY)` to transition it. A **primary guard** ensures the operator never re-seats the pod recorded as the current primary — after a planned failover, the outgoing primary's DMVs can briefly report the new primary as a RESOLVING secondary, and re-seating it would wreck the AG.
+6. If `SET (ROLE = SECONDARY)` fails with Msg 41104 (stale AG resource state), the operator escalates:
    - **If the pod reports PRIMARY locally**: compare the AG sequence numbers of all replicas, and issue `ALTER AG OFFLINE` only on a primary that is older than another one.
-   - **If the pod is in RESOLVING** (unplanned failover): after 15 s, issue `ALTER AG OFFLINE` + bilateral HADR endpoint restart (restart endpoints on both the stuck replica and the current primary). The mirroring transport caches connection state on both sides — restarting only one side is insufficient.
-6. If the first bilateral restart doesn't resolve it, retry every 90 s.
+   - **If the pod is in RESOLVING** (unplanned failover): after 15 s, issue `ALTER AG OFFLINE` + bilateral HADR endpoint restart (restart endpoints on both the stuck replica and the current primary). The mirroring transport caches connection state on both sides — restarting only one side is insufficient. While another secondary is healthy, the primary's endpoint is left alone for the first 90 s.
+7. If the first bilateral restart doesn't resolve it, retry every 90 s.
 
 ### Headless AG detection
 
@@ -247,13 +250,19 @@ After any failover, secondaries may lose database synchronization with the new p
 
 This layered approach handles direct connectivity failures, collateral damage from primary endpoint restarts, and transient DMV inconsistencies after role transitions.
 
+### Node failures
+
+The operator asks Kubernetes to place each replica of an AG, and its own two pods, on different nodes. This is a preference: with fewer nodes than replicas, some still share a node. If a lost node held the primary and another replica, the remaining one may be unable to take over until a second replica is back, so run at least as many nodes as replicas.
+
 ### Replica selection
 
 When a failover is triggered the operator selects the best available synchronous secondary:
 
-1. Only replicas configured with `availabilityMode: SynchronousCommit` and `failoverMode: Automatic` are candidates (asynchronous replicas are never auto-promoted).
-2. A candidate reporting `synchronization_health_desc = HEALTHY` is preferred.
-3. If no candidate reports `HEALTHY` — normal after a primary crash, since `sys.dm_hadr_database_replica_states` reports `NOT SYNCHRONIZING` even for replicas that were synchronized — the operator falls back to the first reachable `SynchronousCommit`/`Automatic` replica.
+1. Only replicas configured with `availabilityMode: SynchronousCommit` and `failoverMode: Automatic` are candidates (asynchronous replicas are never auto-promoted). A replica listed in `status.degradedReplicas` is not one either.
+2. A replica that answers comes before one that does not, and one that reports itself ready for failover before one that does not.
+3. Among those, the replica with the most log (`last_hardened_lsn`) is promoted. A replica with more log than the new primary would have to undo it before it can follow, and writes wait for that. The extra log only holds transactions that were never confirmed.
+
+The choice affects speed, not safety: SQL Server itself refuses to promote a replica that was not synchronized.
 
 ### Guaranteeing a synchronized failover target: `requiredSynchronizedSecondariesToCommit`
 
@@ -395,30 +404,31 @@ During a rollout or a pod deletion the old primary's pod is then restarted. Reco
 
 ### Typical unplanned failover timeline
 
-| Time | Event |
-|---|---|
-| T+0 s | Primary pod is killed / crashes |
-| T+0 s | Kubelet marks pod `NotReady` (Layer 1 fires) |
-| T+~2 s | Next reconcile detects `NotReady`; `PrimaryNotReadySince` is set; requeue after threshold |
-| T+30 s | Threshold exceeded; best `SynchronousCommit`/`Automatic` replica selected |
-| T+~31 s | `ALTER AVAILABILITY GROUP FAILOVER` issued on target pod |
-| T+~32 s | New primary promoted; `status.primaryReplica` updated; listener Service re-pointed |
-| T+~55 s | Killed pod restarts; re-joins as `RESOLVING` |
-| T+~60 s | Operator issues `SET (ROLE = SECONDARY)` — may fail with Msg 41104 (stale transport state) |
-| T+~75 s | `ALTER AG OFFLINE` + bilateral endpoint restart fires (secondary + primary endpoints cycled) |
-| T+~90 s | Transport reconnects; `SET (ROLE = SECONDARY)` succeeds on next reconcile |
-| T+~120 s | All replicas HEALTHY + SYNCHRONIZED |
+Times count from the last committed write, with the default `failoverThresholdSeconds` of 30.
 
-### Measured failover results (v0.41, 3-node AKS, 3 synchronous replicas)
-
-Average wall-clock time from initiation to all replicas HEALTHY + SYNCHRONIZED (3 rounds each):
-
-| Scenario | Stub DB (no load) | TPC-C 5 GB (under load) |
+| Crashed primary | Lost node | Event |
 |---|---|---|
-| **Planned failover** | ~60 s | ~88 s |
-| **Unplanned failover** | ~131 s | ~110 s |
+| T+~1 s | T+~16 s | The operator sees that the primary is gone and starts the threshold timer |
+| T+8 to 21 s | – | The old primary has restarted and is no longer PRIMARY, so the operator promotes a secondary without waiting for the threshold |
+| – | T+~56 s | The threshold is exceeded |
+| – | T+~59 s | The new primary is promoted; the listener Service points to it |
+| T+19 to 42 s | T+~68 s | A secondary follows the new primary and writes continue |
 
-Planned failover completes the role switch in seconds; the bulk of the time is the demoted replica restarting and re-synchronizing. Unplanned failover adds the 30 s `failoverThresholdSeconds` wait plus the 41104 recovery path (ALTER AG OFFLINE + bilateral endpoint restart).
+A frozen primary follows the lost node column. The old primary rejoins as a secondary once its pod runs again, which does not hold up writes.
+
+### Measured failover results (3-node AKS, 3 synchronous replicas)
+
+Longest time without a committed write, with the default `failoverThresholdSeconds` of 30, with and without a TPC-C load. No committed transaction was lost in any round.
+
+| Unplanned failover | Rounds | Time without writes |
+|---|---|---|
+| **SQL Server crashes** | 18 | 19–42 s |
+| **SQL Server process freezes** | 8 | 61–75 s |
+| **Node is lost** | 4 | 66–75 s |
+
+The slowest crashes came less than a minute after the previous crash had been repaired. That repair restarts the primary's HADR endpoint, which also pauses writes for about 9 s by itself.
+
+A planned failover switches roles in seconds. All replicas were HEALTHY + SYNCHRONIZED again after about 60 s without load and 88 s under load (measured with v0.41).
 
 ## Volume Expansion
 
@@ -545,13 +555,18 @@ Webhook certificates are provisioned by cert-manager (see `config/certmanager/`)
 
 See [testing.md](testing.md) for all tests: the unit tests, the e2e suite, the failover scenarios with and without TPC-C load, and the lifecycle scenarios (pod template changes, operator upgrades, recreating the AG, adding a replica, interrupted seeding).
 
-A quick smoke test using `test-ag-failover.sh`, run from the repository root:
+A quick smoke test, run from the repository root with the operator installed and no AG named `mssql-ag` yet:
 
 ```bash
-./testing/test-ag-failover.sh all
+kubectl create secret generic mssql-ag-secret --from-literal=SA_PASSWORD='YourStrong!Passw0rd'
+kubectl apply -f config/samples/sql_v1alpha1_sqlserveravailabilitygroup_3sync.yaml
+./testing/wait-ag-init.sh
+./testing/setup-db.sh
+./testing/test-a-planned-stub.sh
+./testing/test-b-unplanned-stub.sh
 ```
 
-This deploys a three-replica AG, seeds a test database, and exercises both planned and unplanned failover with health checks at every state transition.
+This deploys a three-replica AG in the `default` namespace, adds a test database, and runs three planned and three unplanned failovers.
 
 Additional helpers under `testing/`:
 

@@ -274,6 +274,35 @@ func TestClearRecoveredReplicas(t *testing.T) {
 	}
 }
 
+func TestRestartedAsPrimary(t *testing.T) {
+	seen := time.Now().Truncate(time.Second)
+	running := func(started time.Time) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "ag-0"}, Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{Name: containerName, State: corev1.ContainerState{
+				Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}}}}}}
+	}
+	notStarted := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "ag-0"}}
+	for name, tc := range map[string]struct {
+		clusterType sqlv1alpha1.AGClusterType
+		seen        *metav1.Time
+		pod         *corev1.Pod
+		want        bool
+	}{
+		"restarted":               {sqlv1alpha1.AGClusterTypeExternal, &metav1.Time{Time: seen}, running(seen.Add(5 * time.Second)), true},
+		"same process":            {sqlv1alpha1.AGClusterTypeExternal, &metav1.Time{Time: seen}, running(seen.Add(-time.Hour)), false},
+		"replacement not started": {sqlv1alpha1.AGClusterTypeExternal, &metav1.Time{Time: seen}, notStarted, false},
+		"never seen as primary":   {sqlv1alpha1.AGClusterTypeExternal, nil, running(seen), false},
+		"no cluster manager":      {sqlv1alpha1.AGClusterTypeNone, &metav1.Time{Time: seen}, running(seen.Add(5 * time.Second)), false},
+	} {
+		ag := &sqlv1alpha1.SQLServerAvailabilityGroup{
+			Spec:   sqlv1alpha1.SQLServerAvailabilityGroupSpec{ClusterType: tc.clusterType},
+			Status: sqlv1alpha1.SQLServerAvailabilityGroupStatus{ReplicaStatuses: []sqlv1alpha1.AGReplicaStatus{{Name: "ag-0", LastSeenPrimary: tc.seen}}}}
+		if got := restartedAsPrimary(ag, tc.pod); got != tc.want {
+			t.Errorf("%s: restartedAsPrimary() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 func TestStartingUp(t *testing.T) {
 	now := time.Now()
 	pod := func(started, readyChanged time.Duration, ready corev1.ConditionStatus) *corev1.Pod {

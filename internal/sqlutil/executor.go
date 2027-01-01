@@ -41,8 +41,8 @@ import (
 // keep the reconciler responsive.
 const DefaultExecTimeout = 30 * time.Second
 
-// stateQueryTimeout bounds role and health queries, so that a frozen SQL Server cannot delay a failover.
-const stateQueryTimeout = 5 * time.Second
+// StateQueryTimeout bounds role and health queries, so that a frozen SQL Server cannot delay a failover.
+const StateQueryTimeout = 5 * time.Second
 
 // Executor runs T-SQL statements inside a running SQL Server pod using kubectl exec.
 type Executor struct {
@@ -105,18 +105,13 @@ func (e *Executor) ExecSQL(ctx context.Context, namespace, podName, containerNam
 		return ExecResult{}, fmt.Errorf("could not create SPDY executor: %w", err)
 	}
 
-	// Append a trailing GO so sqlcmd actually executes the batch before EOF.
-	stdin := strings.NewReader(query + "\nGO\n")
-	var stdout, stderr bytes.Buffer
-	err = exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdin:  stdin,
-		Stdout: &stdout,
-		Stderr: &stderr,
-	})
-
-	result := ExecResult{
-		Stdout: strings.TrimSpace(stdout.String()),
-		Stderr: strings.TrimSpace(stderr.String()),
+	var result ExecResult
+	for range maxDialAttempts {
+		// The trailing GO makes sqlcmd execute the batch before EOF.
+		result, err = streamWithDeadline(ctx, exec, query+"\nGO\n")
+		if !isDialError(err) || ctx.Err() != nil {
+			break
+		}
 	}
 
 	if err != nil {
@@ -125,6 +120,38 @@ func (e *Executor) ExecSQL(ctx context.Context, namespace, podName, containerNam
 			result.Stdout, result.Stderr, err)
 	}
 	return result, nil
+}
+
+// streamWithDeadline returns when ctx ends. StreamWithContext alone does not: it ignores ctx while it waits
+// for the API server's answer, which takes about 30 s when the pod's node is gone.
+func streamWithDeadline(ctx context.Context, exec remotecommand.Executor, stdin string) (ExecResult, error) {
+	type outcome struct {
+		result ExecResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var stdout, stderr bytes.Buffer
+		err := exec.StreamWithContext(ctx, remotecommand.StreamOptions{
+			Stdin: strings.NewReader(stdin), Stdout: &stdout, Stderr: &stderr,
+		})
+		done <- outcome{ExecResult{strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String())}, err}
+	}()
+	select {
+	case o := <-done:
+		return o.result, o.err
+	case <-ctx.Done():
+		return ExecResult{}, ctx.Err()
+	}
+}
+
+// maxDialAttempts covers clusters whose API server reaches the nodes through a tunnel: when a node is lost,
+// connections to healthy nodes fail too while they are routed through it.
+const maxDialAttempts = 3
+
+// isDialError reports that the API server did not reach the node, so the command never ran.
+func isDialError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "error dialing backend")
 }
 
 // ServerDiagnostics holds the per-component health reported by sp_server_diagnostics.
@@ -237,7 +264,7 @@ func (e *Executor) IsReady(ctx context.Context, namespace, podName, containerNam
 
 // GetAGRole returns the current AG role of the named instance (PRIMARY, SECONDARY, or RESOLVING).
 func (e *Executor) GetAGRole(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, stateQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, StateQueryTimeout)
 	defer cancel()
 	query := fmt.Sprintf(`
 SET NOCOUNT ON;
@@ -268,11 +295,12 @@ type LocalReplicaState struct {
 	Sequence      int64
 	FailoverReady bool
 	Databases     int
+	HardenedLSN   string // padded with zeros, so a plain comparison tells who has more log
 }
 
 // GetLocalReplicaState queries the named pod for its own AG replica state.
 func (e *Executor) GetLocalReplicaState(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (LocalReplicaState, error) {
-	ctx, cancel := context.WithTimeout(ctx, stateQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, StateQueryTimeout)
 	defer cancel()
 	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, LocalReplicaStateSQL(agName))
 	if err != nil {
@@ -284,7 +312,7 @@ func (e *Executor) GetLocalReplicaState(ctx context.Context, namespace, podName,
 func parseLocalReplicaState(stdout string) (LocalReplicaState, error) {
 	for line := range strings.SplitSeq(stdout, "\n") {
 		fields := strings.Split(strings.TrimSpace(line), "|")
-		if len(fields) != 7 || fields[0] != "REPLICA" {
+		if len(fields) != 8 || fields[0] != "REPLICA" {
 			continue
 		}
 		sequence, err := strconv.ParseInt(fields[4], 10, 64)
@@ -302,6 +330,7 @@ func parseLocalReplicaState(stdout string) (LocalReplicaState, error) {
 			Sequence:      sequence,
 			FailoverReady: fields[5] == "1",
 			Databases:     databases,
+			HardenedLSN:   fields[7],
 		}, nil
 	}
 	return LocalReplicaState{}, nil
@@ -371,6 +400,8 @@ func parseRevertProgress(stdout string) (remainingKB int64, reverting bool, err 
 
 // GetReplicaConfig returns the settings of every replica in the AG, keyed by replica name.
 func (e *Executor) GetReplicaConfig(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (map[string]ReplicaConfig, error) {
+	ctx, cancel := context.WithTimeout(ctx, StateQueryTimeout)
+	defer cancel()
 	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, ReplicaConfigSQL(agName))
 	if err != nil {
 		return nil, err
@@ -412,6 +443,8 @@ func parseResumedCount(stdout string) (int, error) {
 
 // GetRequiredSyncSecondaries returns the AG's REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT.
 func (e *Executor) GetRequiredSyncSecondaries(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (int32, error) {
+	ctx, cancel := context.WithTimeout(ctx, StateQueryTimeout)
+	defer cancel()
 	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, RequiredSyncSecondariesSQL(agName))
 	if err != nil {
 		return 0, err
@@ -468,36 +501,4 @@ func (e *Executor) WriteFileToPod(ctx context.Context, namespace, podName, conta
 		return fmt.Errorf("write file %s to %s failed (stderr=%q): %w", remotePath, podName, stderr.String(), err)
 	}
 	return nil
-}
-
-// GetAGSyncState returns the synchronization health for the local replica in the named AG.
-// It queries synchronization_health_desc from sys.dm_hadr_availability_replica_states,
-// which returns HEALTHY, PARTIALLY_HEALTHY, or NOT_HEALTHY at the replica level.
-// Note: synchronization_state_desc (SYNCHRONIZED/SYNCHRONIZING) is a database-level column
-// found only in sys.dm_hadr_database_replica_states, not in the replica-level DMV.
-func (e *Executor) GetAGSyncState(ctx context.Context, namespace, podName, containerName, saPassword, agName string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, stateQueryTimeout)
-	defer cancel()
-	query := fmt.Sprintf(`
-SET NOCOUNT ON;
-SELECT rs.synchronization_health_desc
-FROM sys.availability_groups ag
-JOIN sys.dm_hadr_availability_replica_states rs ON ag.group_id = rs.group_id
-WHERE ag.name = '%s' AND rs.is_local = 1;`, escapeSQLString(agName))
-
-	res, err := e.ExecSQL(ctx, namespace, podName, containerName, saPassword, query)
-	if err != nil {
-		return "", err
-	}
-
-	// Parse output the same way GetAGRole does: only return recognised values,
-	// skipping the column header and separator lines that sqlcmd always emits.
-	for line := range strings.SplitSeq(res.Stdout, "\n") {
-		line = strings.TrimSpace(line)
-		switch line {
-		case "HEALTHY", "PARTIALLY_HEALTHY", "NOT_HEALTHY":
-			return line, nil
-		}
-	}
-	return "", nil
 }

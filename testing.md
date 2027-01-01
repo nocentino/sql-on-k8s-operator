@@ -7,8 +7,7 @@ This document covers all tests of the sql-on-k8s-operator:
 | [Unit tests](#unit-tests) | `internal/` | Nothing; `make test` downloads the envtest binaries | Every push and pull request |
 | [E2E suite](#e2e-suite) | `test/e2e/` | Docker and Kind | Every push and pull request |
 | [Failover scenarios A to E](#failover-scenarios) | `testing/` | A cluster with a running AG | No |
-| [Lifecycle scenarios F to J](#lifecycle-scenarios) | `testing/` | A cluster with a running AG | No |
-| [End-to-end failover script](#end-to-end-failover-test) | `testing/` | A cluster with the operator | No |
+| [Lifecycle scenarios F to K](#lifecycle-scenarios) | `testing/` | A cluster with a running AG | No |
 
 ## Unit tests
 
@@ -57,23 +56,19 @@ The rest of this document covers the scripts in the `testing/` directory. They u
 
 ## Test plans
 
-Three test plans define the failover validation strategy, each building on the previous:
+Two test plans define the failover validation strategy:
 
 ### 1. Stub database — no load ([Test-ThreeReplica-DBStub.md](testing/Test-ThreeReplica-DBStub.md))
 
 Validates failover mechanics in isolation. Deploys a 3-sync-replica AG, creates a lightweight `tpcc` database (empty, no restore), adds it to the AG, and runs failover scenarios with no transactional load. This is the fastest way to verify operator logic after code changes.
 
-### 2. TPCC-5G database — no load ([Test-ThreeReplica-TPCC-5G.md](testing/Test-ThreeReplica-TPCC-5G.md))
+### 2. TPCC-5G database — under TPC-C load ([Test-ThreeReplica-TPCC-5G-Load.md](testing/Test-ThreeReplica-TPCC-5G-Load.md))
 
-Same failover scenarios but with a real 6.3 GB TPC-C database (50 warehouses) restored from Azure Blob Storage. Tests that the operator handles the seeding, synchronization, and failover of a production-sized database correctly — without concurrent write pressure.
-
-### 3. TPCC-5G database — under TPC-C load ([Test-ThreeReplica-TPCC-5G-Load.md](testing/Test-ThreeReplica-TPCC-5G-Load.md))
-
-The full validation. Restores the same 6.3 GB database, starts HammerDB TPC-C workload (50 warehouses, 8 virtual users), waits 5 minutes for steady state (2 minutes for test E), then runs failover scenarios under continuous transactional pressure. HammerDB is stopped before each failover and restarted after recovery.
+The full validation. Restores a 6.3 GB TPC-C database from Azure Blob Storage, starts HammerDB TPC-C workload (50 warehouses, 8 virtual users), waits 5 minutes for steady state (2 minutes for test E), then runs failover scenarios under continuous transactional pressure. HammerDB keeps running through each failover, so transactions are in progress when the primary goes away. It loses its connections and is restarted after recovery.
 
 ## Failover scenarios
 
-All three test plans exercise scenarios A, B, C and E. Scenario D has no load version and is run on its own:
+Both test plans exercise scenarios A, B, C and E. Scenario D has no load version and is run on its own:
 
 | Scenario | Script (stub) | Script (load) | What it tests |
 |----------|--------------|---------------|---------------|
@@ -81,7 +76,7 @@ All three test plans exercise scenarios A, B, C and E. Scenario D has no load ve
 | **Test B — Unplanned failover** | `test-b-unplanned-stub.sh` | `test-b-load.sh` | Force-delete the primary pod 3 times. The operator detects the failure, promotes a sync secondary, and recovers the restarted replica via bilateral HADR endpoint restart. |
 | **Test C — PreStop hook** | `test-c-prestop-stub.sh` | `test-c-load.sh` | Graceful delete (30-second grace period) 3 times. The preStop lifecycle hook takes the AG offline on the old primary, runs `ALTER AG FAILOVER` on a synchronized secondary and then shuts SQL Server down, so the operator never triggers unplanned failover. |
 | **Test D — Slow failover** | `test-d-slow-failover.sh` | — | Unplanned. Cordon the node, kill SQL Server and force-delete the primary. The preStop hook cannot hand over, and the replacement stays Pending, so the operator promotes a secondary only after `failoverThresholdSeconds`. An earlier promotion fails the test. |
-| **Test E — Frozen primary** | `test-e-sigstop-stub.sh` | `test-e-load.sh` | `SIGSTOP` the `sqlservr` process, once in the stub version and 3 times under load. The pod keeps running, so only the readiness probe reveals the failure. |
+| **Test E — Frozen primary** | `test-e-sigstop-stub.sh` | `test-e-load.sh` | `SIGSTOP` the `sqlservr` process, once in the stub version and 3 times under load. The pod keeps running and stays Ready for a while, so the operator has to notice that SQL Server no longer answers. |
 
 ### Pass criteria
 
@@ -127,7 +122,7 @@ kubectl apply -f config/samples/sql_v1alpha1_sqlserveravailabilitygroup_3sync.ya
 
 ## Confirmed-write check
 
-`write-check.sh` starts a pod that inserts rows through the listener and records every id SQL Server confirmed. The report compares those ids with the rows on the current primary, and shows the longest time without a confirmed write. Tests F to J use it automatically; run it around any other test like this:
+`write-check.sh` starts a pod that inserts rows through the listener and records every id SQL Server confirmed. The report compares those ids with the rows on the current primary, and shows the longest time without a confirmed write. Tests F to K use it automatically; run it around any other test like this:
 
 ```bash
 ./testing/write-check.sh start
@@ -136,26 +131,12 @@ kubectl apply -f config/samples/sql_v1alpha1_sqlserveravailabilitygroup_3sync.ya
 ./testing/write-check.sh stop
 ```
 
-## End-to-end failover test
-
-`test-ag-failover.sh` deploys the 2 sync + 1 async sample AG from scratch and exercises both planned and unplanned failover. The operator must already be installed. It does not require HammerDB or a pre-existing database. Run it from the repository root.
-
-```bash
-./testing/test-ag-failover.sh all        # Run all 5 phases
-./testing/test-ag-failover.sh deploy     # Phase 1: clean deploy
-./testing/test-ag-failover.sh verify     # Phase 2: wait for bootstrap
-./testing/test-ag-failover.sh adddb      # Phase 3: create + seed testdb
-./testing/test-ag-failover.sh planned    # Phase 4: planned failover
-./testing/test-ag-failover.sh unplanned  # Phase 5: unplanned failover
-```
-
 ## Scripts
 
 ### Test scripts
 
 | Script | Description |
 |--------|-------------|
-| `test-ag-failover.sh` | End-to-end: deploy AG + planned + unplanned failover (no load) |
 | `test-a-planned-stub.sh` | Planned failover rotation with stub DB |
 | `test-a-load.sh` | Planned failover rotation under TPC-C load |
 | `test-b-unplanned-stub.sh` | Unplanned failover ×3 with stub DB |
@@ -178,7 +159,7 @@ kubectl apply -f config/samples/sql_v1alpha1_sqlserveravailabilitygroup_3sync.ya
 |--------|-------------|---------|
 | `monitor-ag.sh` | Writes 1-second CSV of AG role/health/pod readiness | Tests A to E |
 | `write-check.sh` | Checks for lost confirmed writes and measures write pauses | Run by hand |
-| `lib-ag.sh` | Shared functions, sourced by other scripts | `write-check.sh`, tests F to J |
+| `lib-ag.sh` | Shared functions, sourced by other scripts | `write-check.sh`, tests F to K |
 | `logbackup-loop.sh` | `BACKUP LOG [tpcc] TO DISK='NUL'` every 30 s | Load test scripts |
 | `wait-synchronized.sh` | Polls until all replicas are SYNCHRONIZED + HEALTHY | `setup-db.sh` |
 
@@ -210,4 +191,4 @@ The load test scripts (`test-a-load.sh`, `test-b-load.sh`, `test-c-load.sh`, `te
 
 ## Output
 
-Tests A to J save their results to `testing/logs/`. `test-ag-failover.sh` only prints them. Tests A to E also save a CSV from `monitor-ag.sh` with 1-second snapshots of replica role, sync state, and pod readiness for post-test analysis.
+Tests A to K save their results to `testing/logs/`. Tests A to E also save a CSV from `monitor-ag.sh` with 1-second snapshots of replica role, sync state, and pod readiness for post-test analysis.

@@ -188,7 +188,7 @@ DECLARE @ep NVARCHAR(128) = (
 IF @ep IS NOT NULL
 BEGIN
     EXEC(N'ALTER ENDPOINT [' + @ep + N'] STATE = STOPPED');
-    WAITFOR DELAY '00:00:03';
+    WAITFOR DELAY '00:00:01';
     EXEC(N'ALTER ENDPOINT [' + @ep + N'] STATE = STARTED');
 END`
 }
@@ -445,7 +445,8 @@ BEGIN
 END`, escapeSQLString(agName), quotedAG, clusterType, quotedAG)
 }
 
-// LocalReplicaStateSQL returns one "REPLICA|role|health|connected|sequence|failover_ready|databases" row.
+// LocalReplicaStateSQL returns one "REPLICA|role|health|connected|sequence|failover_ready|databases|hardened_lsn" row.
+// The LSNs of all databases are added up: a replica with more log in one of them has the higher sum.
 func LocalReplicaStateSQL(agName string) string {
 	return fmt.Sprintf(`SET NOCOUNT ON;
 SELECT 'REPLICA|' + ISNULL(rs.role_desc, '') + '|' + ISNULL(rs.synchronization_health_desc, '')
@@ -455,6 +456,9 @@ SELECT 'REPLICA|' + ISNULL(rs.role_desc, '') + '|' + ISNULL(rs.synchronization_h
         WHERE dcs.replica_id = rs.replica_id AND dcs.is_failover_ready = 0) THEN '0' ELSE '1' END
     + '|' + CAST((SELECT COUNT(*) FROM sys.availability_databases_cluster adc
         WHERE adc.group_id = ag.group_id) AS varchar(10))
+    + '|' + RIGHT(REPLICATE('0', 38) + CAST(ISNULL((SELECT SUM(CAST(drs.last_hardened_lsn AS decimal(38, 0)))
+        FROM sys.dm_hadr_database_replica_states drs
+        WHERE drs.group_id = ag.group_id AND drs.is_local = 1), 0) AS varchar(38)), 38)
 FROM sys.availability_groups ag
 JOIN sys.dm_hadr_availability_replica_states rs ON ag.group_id = rs.group_id
 WHERE ag.name = '%s' AND rs.is_local = 1;`, escapeSQLString(agName))

@@ -143,7 +143,9 @@ write_check_report() {
     now=$(kubectl exec write-check -- date +%s.%N)
     kubectl exec write-check -- cat /tmp/acked > "$base.acked"
     # READPAST: a stalled insert holds its lock, and it was not confirmed anyway.
-    sql "$primary" "SELECT id FROM [$DB].dbo.write_check WITH (READPAST);" | grep -E '^[0-9]+$' | LC_ALL=C sort > "$base.found"
+    sql "$primary" "SELECT id FROM [$DB].dbo.write_check WITH (READPAST);" > "$base.found" \
+        || { say "  Write check: could not read the table on $primary"; ACKED=0; MISSING=unknown; MAX_GAP=999; return 1; }
+    grep -E '^[0-9]+$' "$base.found" | LC_ALL=C sort > "$base.rows" && mv "$base.rows" "$base.found"
     awk '{print $2}' "$base.acked" | LC_ALL=C sort > "$base.ids"
     ACKED=$(wc -l < "$base.ids" | tr -d ' ')
     MISSING=$(LC_ALL=C comm -23 "$base.ids" "$base.found" | wc -l | tr -d ' ')
