@@ -2732,7 +2732,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(
 	}
 
 	elapsed := time.Since(ag.Status.PrimaryNotReadySince.Time)
-	if restartedAsPrimary(ag, primaryPod) && primaryLost(latest, primaryPodName) {
+	if restartedAsPrimary(ag, primaryPod) && primaryLost(latest, primaryPodName) && peersReachable(ag, latest, primaryPodName) {
 		log.Info("Primary has restarted and lost its role; not waiting for the threshold", "pod", primaryPodName, "elapsed", elapsed.Round(time.Second))
 		return r.failoverAfterThreshold(ctx, ag, primaryPodName, patch, elapsed, false)
 	}

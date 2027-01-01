@@ -60,6 +60,14 @@ func servesAsPrimary(observations []replicaObservation, pod string) bool {
 	})
 }
 
+// peersReachable reports that no other replica can have been promoted unnoticed: each one answers, or is
+// degraded and therefore never promoted.
+func peersReachable(ag *sqlv1alpha1.SQLServerAvailabilityGroup, observations []replicaObservation, primary string) bool {
+	return !slices.ContainsFunc(observations, func(o replicaObservation) bool {
+		return o.Pod != primary && !o.Reachable && !isDegraded(ag, o.Pod)
+	})
+}
+
 // hungConnections returns the replicas that answer the operator if the primary is connected to none of them.
 func hungConnections(observations []replicaObservation, replicas map[string]sqlutil.ReplicaConfig, primary string) []string {
 	var pods []string

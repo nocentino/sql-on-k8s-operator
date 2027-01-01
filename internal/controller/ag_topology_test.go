@@ -116,6 +116,21 @@ func TestHungConnections(t *testing.T) {
 	}
 }
 
+func TestPeersReachable(t *testing.T) {
+	primary, answers, silent := replicaObservation{Pod: "ag-0"}, observed("ag-1", agRoleSecondary, 1, true, false), replicaObservation{Pod: "ag-2"}
+	ag := &sqlv1alpha1.SQLServerAvailabilityGroup{}
+	if !peersReachable(ag, []replicaObservation{primary, answers}, "ag-0") {
+		t.Error("the lost primary itself must not count")
+	}
+	if peersReachable(ag, []replicaObservation{primary, answers, silent}, "ag-0") {
+		t.Error("a silent replica may have been promoted")
+	}
+	ag.Status.DegradedReplicas = []string{"ag-2"}
+	if !peersReachable(ag, []replicaObservation{primary, answers, silent}, "ag-0") {
+		t.Error("a degraded replica is never promoted")
+	}
+}
+
 func TestPrimaryLost(t *testing.T) {
 	frozen := replicaObservation{Pod: "ag-0"}
 	connected := observed("ag-1", agRoleSecondary, 1, true, true)
