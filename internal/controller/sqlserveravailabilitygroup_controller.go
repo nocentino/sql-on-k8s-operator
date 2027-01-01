@@ -1369,14 +1369,33 @@ func (r *SQLServerAvailabilityGroupReconciler) recordPrimaryDiagsFailures(
 // startupGrace covers the readiness probe's initial delay and a few attempts.
 const startupGrace = 90 * time.Second
 
-// startingUp reports whether SQL Server started recently and the pod has not been Ready since.
-func startingUp(pod *corev1.Pod, now time.Time) bool {
-	var started time.Time
-	for _, c := range pod.Status.ContainerStatuses {
-		if c.Name == containerName && c.State.Running != nil {
-			started = c.State.Running.StartedAt.Time
+// restartedAsPrimary reports that the SQL Server of a pod that is not Ready started after it was last seen as
+// PRIMARY. A restarted replica of an EXTERNAL AG comes back as RESOLVING, never as PRIMARY.
+func restartedAsPrimary(ag *sqlv1alpha1.SQLServerAvailabilityGroup, pod *corev1.Pod) bool {
+	if effectiveClusterType(ag.Spec.ClusterType) != string(sqlv1alpha1.AGClusterTypeExternal) ||
+		isPodReady(pod) || !pod.DeletionTimestamp.IsZero() {
+		return false
+	}
+	for _, s := range ag.Status.ReplicaStatuses {
+		if s.Name == pod.Name && s.LastSeenPrimary != nil {
+			return sqlServerStarted(pod).After(s.LastSeenPrimary.Time)
 		}
 	}
+	return false
+}
+
+func sqlServerStarted(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.Name == containerName && c.State.Running != nil {
+			return c.State.Running.StartedAt.Time
+		}
+	}
+	return time.Time{}
+}
+
+// startingUp reports whether SQL Server started recently and the pod has not been Ready since.
+func startingUp(pod *corev1.Pod, now time.Time) bool {
+	started := sqlServerStarted(pod)
 	if started.IsZero() || !pod.DeletionTimestamp.IsZero() || now.Sub(started) >= startupGrace {
 		return false
 	}
@@ -2713,12 +2732,18 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(
 	}
 
 	elapsed := time.Since(ag.Status.PrimaryNotReadySince.Time)
+	if restartedAsPrimary(ag, primaryPod) && primaryLost(latest, primaryPodName) {
+		log.Info("Primary has restarted and lost its role; not waiting for the threshold", "pod", primaryPodName, "elapsed", elapsed.Round(time.Second))
+		return r.failoverAfterThreshold(ctx, ag, primaryPodName, patch, elapsed, false)
+	}
 	if elapsed < threshold {
 		remaining := threshold - elapsed
 		log.Info("Primary pod NotReady; waiting for threshold",
 			"pod", primaryPodName, "elapsed", elapsed.Round(time.Second), "remaining", remaining.Round(time.Second))
 		return ctrl.Result{RequeueAfter: min(remaining, primaryDownPoll)}, nil
 	}
+	log.Info("Primary NotReady threshold exceeded; selecting failover target",
+		"pod", primaryPodName, "elapsed", elapsed.Round(time.Second))
 	return r.failoverAfterThreshold(ctx, ag, primaryPodName, patch, elapsed, podReady && !answers)
 }
 
@@ -2761,10 +2786,6 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverAfterThreshold(
 		log.Info("Primary answers again; not failing over", "pod", primaryPodName)
 		return ctrl.Result{RequeueAfter: primaryDownPoll}, nil
 	}
-
-	// Threshold exceeded and no peer is PRIMARY — select and promote the best synchronous secondary.
-	log.Info("Primary NotReady threshold exceeded; selecting failover target",
-		"pod", primaryPodName, "elapsed", elapsed.Round(time.Second))
 
 	fencedTarget := ""
 	if actualPrimary == primaryPodName {
