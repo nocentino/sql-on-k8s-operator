@@ -217,20 +217,29 @@ func TestParseResumedCount(t *testing.T) {
 
 func TestParseLocalReplicaState(t *testing.T) {
 	header := "\n----------\n"
-	got, err := parseLocalReplicaState(header + "REPLICA|SECONDARY|HEALTHY|CONNECTED|8589934596|1|2\n")
-	want := LocalReplicaState{Role: "SECONDARY", Health: "HEALTHY", Connected: true, Sequence: 8589934596, FailoverReady: true, Databases: 2}
+	got, err := parseLocalReplicaState(header + "REPLICA|SECONDARY|HEALTHY|CONNECTED|8589934596|1|2|0042\n")
+	want := LocalReplicaState{Role: "SECONDARY", Health: "HEALTHY", Connected: true, Sequence: 8589934596, FailoverReady: true, Databases: 2, HardenedLSN: "0042"}
 	if err != nil || got != want {
 		t.Errorf("parseLocalReplicaState() = %+v, %v; want %+v", got, err, want)
 	}
-	got, err = parseLocalReplicaState(header + "REPLICA|RESOLVING|NOT_HEALTHY|DISCONNECTED|1|0|1")
+	got, err = parseLocalReplicaState(header + "REPLICA|RESOLVING|NOT_HEALTHY|DISCONNECTED|1|0|1|0")
 	if err != nil || got.Connected || got.FailoverReady {
 		t.Errorf("DISCONNECTED replica parsed as %+v, %v", got, err)
 	}
 	if got, err = parseLocalReplicaState(header); err != nil || got != (LocalReplicaState{}) {
 		t.Errorf("no rows parsed as %+v, %v; want the zero value", got, err)
 	}
-	if _, err = parseLocalReplicaState("REPLICA|PRIMARY|HEALTHY|CONNECTED|x|1|1"); err == nil {
+	if _, err = parseLocalReplicaState("REPLICA|PRIMARY|HEALTHY|CONNECTED|x|1|1|0"); err == nil {
 		t.Error("expected an error for a malformed sequence number")
+	}
+}
+
+func TestIsDialError(t *testing.T) {
+	if !isDialError(errors.New(`error dialing backend: proxy error from localhost:9443 while dialing 10.224.0.5:10250`)) {
+		t.Error("a failed tunnel connection is a dial error")
+	}
+	if isDialError(nil) || isDialError(errors.New("command terminated with exit code 1")) {
+		t.Error("a command that ran must not be repeated")
 	}
 }
 

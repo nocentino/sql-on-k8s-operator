@@ -98,6 +98,42 @@ func TestPrimaryLost(t *testing.T) {
 	}
 }
 
+func TestFailoverTargetHasTheMostLog(t *testing.T) {
+	ag := bootstrapAGFixture(sqlv1alpha1.AGClusterTypeExternal)
+	ag.Spec.Replicas = append(ag.Spec.Replicas, ag.Spec.Replicas[0])
+	with := func(o replicaObservation, lsn string) replicaObservation { o.HardenedLSN = lsn; return o }
+	former := replicaObservation{Pod: "ag-0"}
+	less := with(observed("ag-1", agRoleSecondary, 5, true, false), "0188320")
+	more := with(observed("ag-2", agRoleSecondary, 5, true, false), "0188368")
+
+	if got := chooseHeadlessTarget(ag, []replicaObservation{former, less, more}, "ag-0"); got != "ag-2" {
+		t.Errorf("chooseHeadlessTarget() = %q, want ag-2", got)
+	}
+	notReady, behind := more, more
+	notReady.FailoverReady = false
+	behind.Sequence = 4
+	for name, tc := range map[string]struct {
+		observations []replicaObservation
+		want         string
+	}{
+		"most log":                        {[]replicaObservation{former, less, more}, "ag-2"},
+		"ready before most log":           {[]replicaObservation{former, less, notReady}, "ag-1"},
+		"missed a change of the AG":       {[]replicaObservation{former, {Pod: "ag-1"}, behind, observed("ag-3", agRoleSecondary, 5, true, false)}, "ag-1"},
+		"reachable before unreachable":    {[]replicaObservation{former, {Pod: "ag-1"}, notReady}, "ag-2"},
+		"only an unreachable one is left": {[]replicaObservation{former, {Pod: "ag-1"}, {Pod: "ag-2"}}, "ag-1"},
+	} {
+		replicas := ag.DeepCopy()
+		for len(replicas.Spec.Replicas) < len(tc.observations) {
+			async := ag.Spec.Replicas[0]
+			async.AvailabilityMode = sqlv1alpha1.AsynchronousCommit
+			replicas.Spec.Replicas = append(replicas.Spec.Replicas, async)
+		}
+		if got := selectFailoverTarget(replicas, tc.observations, "ag-0"); got != tc.want {
+			t.Errorf("%s: selectFailoverTarget() = %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
 func TestChooseHeadlessTarget(t *testing.T) {
 	syncAuto := sqlv1alpha1.AGReplicaSpec{
 		AvailabilityMode: sqlv1alpha1.SynchronousCommit, FailoverMode: sqlv1alpha1.FailoverModeAutomatic}

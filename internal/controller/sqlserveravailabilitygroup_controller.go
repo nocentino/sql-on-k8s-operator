@@ -18,6 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -1412,101 +1413,6 @@ func isPodReady(pod *corev1.Pod) bool {
 	return false
 }
 
-// selectFailoverTarget picks the best synchronous secondary for an unplanned failover.
-//
-// Selection is done in two passes:
-//  1. Prefer replicas whose synchronization_health_desc = HEALTHY (all databases SYNCHRONIZED).
-//     This guarantees zero data loss for synchronous-commit replicas.
-//  2. If no HEALTHY replica is found (e.g. primary just died and secondaries are still
-//     transitioning, or SQL Server is temporarily unresponsive), fall back to the first
-//     configured SynchronousCommit/Automatic replica. SQL Server will accept FAILOVER on
-//     a synchronized replica even when the primary is offline (it checks the persisted
-//     synchronization state). If the replica was not synchronized, SQL Server returns
-//     error 41142 and the operator retries on the next reconcile.
-//
-// A replica is considered for either pass only when:
-//   - AvailabilityMode = SynchronousCommit — async replicas are never auto-failed over to.
-//   - FailoverMode = Automatic — only replicas explicitly configured for automatic failover.
-//
-// NOTE: We intentionally do NOT pre-filter candidates by SQL reachability. After an unplanned
-// primary failure, secondaries may be temporarily unresponsive to SELECT 1 (e.g. RESOLVING
-// state transitions, redo thread activity, or transient kubelet exec latency). Skipping them
-// entirely would leave the AG in a headless state indefinitely. Instead, we capture them as
-// best-effort candidates and let the subsequent FAILOVER command retry until the target
-// is ready to accept commands (or SQL Server rejects with 41142 if not synchronized).
-//
-// NOTE: synchronization_state_desc (SYNCHRONIZED/SYNCHRONIZING) lives in
-// sys.dm_hadr_DATABASE_replica_states, not sys.dm_hadr_availability_replica_states.
-// We use GetAGSyncState which reads synchronization_health_desc (HEALTHY/PARTIALLY_HEALTHY/
-// NOT_HEALTHY) from the replica-level DMV — the correct aggregate for this decision.
-func (r *SQLServerAvailabilityGroupReconciler) selectFailoverTarget(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) (string, error) {
-	log := logf.FromContext(ctx)
-	saPassword, err := r.getSAPassword(ctx, ag)
-	if err != nil {
-		return "", err
-	}
-	exec := &sqlutil.Executor{Client: r.KubeClient, RestConfig: r.RestConfig}
-
-	// Split the best-effort fallback into two tiers: a reachable-but-not-HEALTHY
-	// replica is always preferred over an unreachable replica because FAILOVER
-	// against an unreachable pod will itself fail and force another reconcile.
-	var bestEffortReachable string   // reachable but not HEALTHY
-	var bestEffortUnreachable string // sync health query failed (SQL unreachable)
-	for i, rep := range ag.Spec.Replicas {
-		podName := podNameForReplica(ag, i)
-		if podName == ag.Status.PrimaryReplica {
-			continue
-		}
-		if effectiveReplica(ag, i).AvailabilityMode != sqlv1alpha1.SynchronousCommit {
-			continue // never auto-failover to asynchronous replicas
-		}
-		if rep.FailoverMode != sqlv1alpha1.FailoverModeAutomatic {
-			continue // only promote replicas explicitly configured for automatic failover
-		}
-
-		// Check replica-level synchronization health.
-		// If the check fails (SQL Server temporarily unreachable), keep the candidate as
-		// best-effort rather than skipping it entirely. The FAILOVER command will be
-		// retried and will succeed once the target's SQL Server is ready to accept commands.
-		health, hErr := exec.GetAGSyncState(ctx, ag.Namespace, podName, containerName, saPassword, ag.Spec.AGName)
-		if hErr != nil {
-			log.Info("Could not check sync health for candidate; keeping as unreachable best-effort fallback",
-				"pod", podName, "err", hErr)
-			if bestEffortUnreachable == "" {
-				bestEffortUnreachable = podName
-			}
-			continue
-		}
-
-		log.Info("Candidate synchronous replica sync health", "pod", podName, "health", health)
-		if health == agHealthy {
-			// All databases SYNCHRONIZED — ideal target, no data loss.
-			return podName, nil
-		}
-
-		// Reachable but not HEALTHY (e.g. primary just died, replica is transitioning).
-		// Preferred over an unreachable replica because the subsequent FAILOVER
-		// command at least has a live SQL Server to return 41142 or succeed.
-		if bestEffortReachable == "" {
-			bestEffortReachable = podName
-		}
-		log.Info("Candidate not HEALTHY; keeping as reachable best-effort fallback", "pod", podName, "health", health)
-	}
-
-	if bestEffortReachable != "" {
-		log.Info("No HEALTHY replica found; using reachable best-effort replica for failover",
-			"pod", bestEffortReachable)
-		return bestEffortReachable, nil
-	}
-	if bestEffortUnreachable != "" {
-		log.Info("No HEALTHY or reachable replica found; using unreachable best-effort replica for failover",
-			"pod", bestEffortUnreachable)
-		return bestEffortUnreachable, nil
-	}
-
-	return "", fmt.Errorf("no SynchronousCommit replica with failoverMode=Automatic available for automatic failover")
-}
-
 // reconcileResolvingReplicas detects secondaries stuck in RESOLVING role (CLUSTER_TYPE = EXTERNAL)
 // and transitions each one to SECONDARY by issuing ALTER AVAILABILITY GROUP SET (ROLE = SECONDARY).
 //
@@ -2028,6 +1934,8 @@ const (
 	reconnectAfter = 8 * time.Second
 	// reattachPoll keeps a frozen former primary from slowing down the others.
 	reattachPoll = 2 * time.Second
+	// reattachSettle lets a secondary that has connected to the new primary synchronize in peace.
+	reattachSettle = 20 * time.Second
 )
 
 // followsPrimary reports whether a secondary is synchronized with the current primary.
@@ -2087,6 +1995,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reattachSecondaries(
 			gap[o.Pod] = max(2*gap[o.Pod], 2*time.Second)
 			next[o.Pod] = time.Now().Add(gap[o.Pod])
 			if err == nil {
+				if asked[o.Pod] && o.Connected {
+					next[o.Pod] = time.Now().Add(reattachSettle)
+				}
 				asked[o.Pod] = true
 				r.reseatFirstFailureTime.Store(lastReseatKey(ag, o.Pod), time.Now())
 			}
@@ -2413,9 +2324,8 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 
 	targetPod := chooseHeadlessTarget(ag, observations, primaryPodName)
 	if targetPod == "" {
-		var selErr error
-		if targetPod, selErr = r.selectFailoverTarget(ctx, ag); selErr != nil || targetPod == "" {
-			log.Info("No eligible failover target for headless AG; will retry", "err", selErr)
+		if targetPod = selectFailoverTarget(ag, observations, primaryPodName); targetPod == "" {
+			log.Info("No eligible failover target for headless AG; will retry")
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
 	}
@@ -2428,6 +2338,7 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverHeadlessAG(
 			r.setFailoverBlockedIfStuck(ctx, ag, patch, ag.Status.PrimaryNotReadySince.Time)
 		} else {
 			log.Error(foErr, "Failover command failed for headless AG; will retry", "target", targetPod)
+			return ctrl.Result{RequeueAfter: primaryDownPoll}, nil
 		}
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
@@ -2752,6 +2663,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(
 			// the NotReady timer logic below so the same threshold/timer path is used.
 			log.Info("Primary is K8s-Ready but sp_server_diagnostics reports unhealthy; treating as degraded",
 				"pod", primaryPodName)
+		} else if ag.Status.PrimaryDiagsFailures > 0 {
+			// It may have frozen just now: look again soon instead of sending it more queries.
+			return ctrl.Result{RequeueAfter: primaryDownPoll}, nil
 		} else {
 			// The primary pod is K8s-Ready AND SQL is healthy, but it may have restarted
 			// after being killed and come back as SECONDARY/RESOLVING, leaving the AG with
@@ -2806,11 +2720,12 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileFailover(
 			"pod", primaryPodName, "elapsed", elapsed.Round(time.Second), "remaining", remaining.Round(time.Second))
 		return ctrl.Result{RequeueAfter: min(remaining, primaryDownPoll)}, nil
 	}
-	return r.failoverAfterThreshold(ctx, ag, primaryPodName, patch, elapsed)
+	return r.failoverAfterThreshold(ctx, ag, primaryPodName, patch, elapsed, podReady && !answers)
 }
 
 func (r *SQLServerAvailabilityGroupReconciler) failoverAfterThreshold(
 	ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup, primaryPodName string, patch client.Patch, elapsed time.Duration,
+	onlySilent bool,
 ) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -2843,20 +2758,30 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverAfterThreshold(
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
+	if onlySilent && actualPrimary == primaryPodName {
+		log.Info("Primary answers again; not failing over", "pod", primaryPodName)
+		return ctrl.Result{RequeueAfter: primaryDownPoll}, nil
+	}
+
 	// Threshold exceeded and no peer is PRIMARY — select and promote the best synchronous secondary.
 	log.Info("Primary NotReady threshold exceeded; selecting failover target",
 		"pod", primaryPodName, "elapsed", elapsed.Round(time.Second))
 
-	targetPod, selErr := r.selectFailoverTarget(ctx, ag)
-	if selErr != nil || targetPod == "" {
-		log.Info("No eligible failover target; will retry", "err", selErr)
+	fencedTarget := ""
+	if actualPrimary == primaryPodName {
+		fencedTarget = switchoverTarget(ag, observations, primaryPodName)
+	}
+	targetPod := cmp.Or(fencedTarget, selectFailoverTarget(ag, observations, primaryPodName))
+	if targetPod == "" {
+		log.Info("No eligible failover target; will retry")
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
+	log.Info("Selected the failover target", "pod", targetPod, "replicas", observations)
 
 	var foRes sqlutil.ExecResult
 	var foErr error
 	// Fence only when the target is known to be ready, so a rejected failover cannot stop a working primary.
-	if actualPrimary == primaryPodName && switchoverTarget(ag, observations, primaryPodName) == targetPod {
+	if fencedTarget != "" {
 		foErr = switchover(ctx, ag, exec, saPassword, primaryPodName, targetPod, false)
 	} else {
 		foRes, foErr = exec.ExecSQL(ctx, ag.Namespace, targetPod, containerName, saPassword,
@@ -2868,6 +2793,7 @@ func (r *SQLServerAvailabilityGroupReconciler) failoverAfterThreshold(
 			r.setFailoverBlockedIfStuck(ctx, ag, patch, ag.Status.PrimaryNotReadySince.Time)
 		} else {
 			log.Error(foErr, "Failover command failed; will retry", "target", targetPod)
+			return ctrl.Result{RequeueAfter: primaryDownPoll}, nil
 		}
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
@@ -3061,7 +2987,9 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileCertificateExpiry(ctx co
 			`SET NOCOUNT ON; SELECT CONVERT(varchar(19), expiry_date, 120) FROM sys.certificates WHERE name = '%s';`,
 			certName,
 		)
-		res, execErr := exec.ExecSQL(ctx, ag.Namespace, podName, containerName, saPassword, query)
+		queryCtx, cancel := context.WithTimeout(ctx, sqlutil.StateQueryTimeout)
+		res, execErr := exec.ExecSQL(queryCtx, ag.Namespace, podName, containerName, saPassword, query)
+		cancel()
 		if execErr != nil {
 			// Pod unreachable or SQL unavailable — skip; next reconcile will retry.
 			continue
